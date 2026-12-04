@@ -69,6 +69,8 @@ std::string timestampLocal() {
   return buffer;
 }
 
+
+
 void printClocks(const gpuobs::CudaDeviceInfo& cudaInfo, const gpuobs::NvmlClockInfo& clocks) {
   if (clocks.maxSmReported || clocks.maxMemoryReported) {
     std::cout << "Clocks";
