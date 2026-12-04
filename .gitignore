@@ -1,0 +1,43 @@
+# Build trees
+build/
+cmake-build-*/
+out/
+
+# Compiled binaries and objects
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+*.exe
+*.out
+matmul
+**/gpu_monitor
+
+# CUDA / nvcc intermediates
+*.cubin
+*.fatbin
+*.fatbin.c
+*.ptx
+*.cu.o
+*.cudafe*
+*.module_id
+*.reg.c
+tmpxft_*
+
+# Editor / IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Cursor local project state
+.cursor/
+
+# Python junk if any show up later
+__pycache__/
+*.pyc
+.venv/
+venv/
