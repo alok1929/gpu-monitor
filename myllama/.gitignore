@@ -1,0 +1,23 @@
+# Local secrets (Hugging Face token, API keys)
+.env
+.env.*
+
+# CMake / compile output (repo root .gitignore also has build/)
+build/
+
+# Downloaded weights (large; fetch with hf-cli or your own path)
+models/*.gguf
+models/**/*.gguf
+*.gguf
+
+# Greedy-decode / forward trace dumps from --log
+myllama-trace.txt
+*-trace.txt
+*trace*.txt
+
+# Ad-hoc run logs
+*-question.txt
+
+# Hugging Face CLI cache if pointed here
+.cache/
+hf-cache/
