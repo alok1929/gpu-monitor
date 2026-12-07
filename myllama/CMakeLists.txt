@@ -19,6 +19,7 @@ set(MYLLAMA_SOURCES
     models/gemma3.cpp
     tokenizer/vocab.cpp
     engine/model_runner.cpp
+    engine/kv_cache.cpp
     engine/tensor_debug.cpp
     engine/log_sink.cpp
     layers/lm_head.cpp

@@ -1,4 +1,5 @@
 #include "models/gemma3.h"
+#include "engine/kv_cache.h"
 #include "utils/gguf.h"
 #include "common.h"
 #include "layers/ops.h"
@@ -158,7 +159,9 @@ ggml_tensor * gemma3_model::build_decoder_layer_graph(ggml_context * ctx, ggml_c
                                                       ggml_tensor * mask_sliding,
                                                       ggml_tensor * mask_global,
                                                       int layer_index,
-                                                      DecoderLayerDebug * dbg) const {
+                                                      DecoderLayerDebug * dbg,
+                                                      KvCache * kv, int n_kv,
+                                                      ggml_tensor * kv_idxs) const {
     const auto & hp = hparams;
     const int hd = hp.head_dim;
     const int n_head = hp.n_head;
@@ -193,8 +196,14 @@ ggml_tensor * gemma3_model::build_decoder_layer_graph(ggml_context * ctx, ggml_c
 
     ggml_tensor * mask = is_gemma3_global_layer(layer_index) ? mask_global : mask_sliding;
     ggml_tensor * attn_probs = nullptr;
-    cur = build_attention_prefill(ctx, gf, Q, K, V, mask, hd, n_head, n_head_kv, kq_scale,
-                                  dbg ? &attn_probs : nullptr);
+    if (kv && kv_idxs) {
+        cur = build_attention_cached(ctx, gf, Q, K, V, kv->k[layer_index], kv->v[layer_index],
+                                     kv_idxs, mask, n_kv, hd, n_head, n_head_kv, kq_scale,
+                                     dbg ? &attn_probs : nullptr);
+    } else {
+        cur = build_attention_prefill(ctx, gf, Q, K, V, mask, hd, n_head, n_head_kv, kq_scale,
+                                      dbg ? &attn_probs : nullptr);
+    }
     if (dbg) dbg->attn_probs = attn_probs;
 
     cur = linear(ctx, L.wo, cur);
@@ -216,13 +225,16 @@ ggml_tensor * gemma3_model::build_decoder_layer_graph(ggml_context * ctx, ggml_c
 ggml_tensor * gemma3_model::build_forward_graph(ggml_context * ctx, ggml_cgraph * gf,
                                                 ggml_tensor * embd_in, ggml_tensor * pos,
                                                 ggml_tensor * mask_sliding,
-                                                ggml_tensor * mask_global) const {
+                                                ggml_tensor * mask_global,
+                                                KvCache * kv, int n_kv,
+                                                ggml_tensor * kv_idxs) const {
     const auto & hp = hparams;
 
     ggml_tensor * inpL = ggml_scale(ctx, embd_in, sqrtf((float) hp.n_embd));
 
     for (int il = 0; il < hp.n_layer; il++) {
-        inpL = build_decoder_layer_graph(ctx, gf, inpL, pos, mask_sliding, mask_global, il, nullptr);
+        inpL = build_decoder_layer_graph(ctx, gf, inpL, pos, mask_sliding, mask_global, il, nullptr,
+                                         kv, n_kv, kv_idxs);
     }
 
     return lm_head_logits(ctx, gf, inpL, output_norm, output, hp.rms_eps);

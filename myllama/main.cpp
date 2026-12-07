@@ -10,7 +10,9 @@
 
 using namespace myllama;
 
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <iostream>
 #include <memory>
@@ -37,6 +39,7 @@ int main(int argc, char ** argv) {
     bool quiet   = false;
     bool trace_all_layers = false;
     bool no_log_file = false;
+    int bench_new_tokens = 0;
     std::string log_path = "myllama-trace.txt";
     const char * path = default_path;
 
@@ -55,6 +58,10 @@ int main(int argc, char ** argv) {
         } else if (a == "--log") {
             if (i + 1 < argc && argv[i + 1][0] != '-') {
                 log_path = argv[++i];
+            }
+        } else if (a == "--bench") {
+            if (i + 1 < argc) {
+                bench_new_tokens = std::atoi(argv[++i]);
             }
         } else if (a == "-h" || a == "--help") {
             print_usage(argv[0]);
@@ -84,6 +91,21 @@ int main(int argc, char ** argv) {
     ContextParams cp;
     ModelRunner runner;
     runner.init(*gemma, cp);
+
+    if (bench_new_tokens > 0) {
+        GenerateOptions go;
+        go.verbose        = false;
+        go.max_new_tokens = bench_new_tokens;
+        const std::string prompt = vocab.wrap_user_prompt("The capital of France is");
+        const auto t0 = std::chrono::steady_clock::now();
+        const std::string out = runner.generate_greedy(vocab, prompt, go);
+        const auto t1 = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        fprintf(stderr, "bench: %d new tokens in %.1f ms (%.2f ms/token)\n",
+                bench_new_tokens, ms, ms / bench_new_tokens);
+        fprintf(stderr, "bench: %zu output chars\n", out.size());
+        return 0;
+    }
 
     if (trace) {
         printf("Gemma3 RoPE trace mode.\n");

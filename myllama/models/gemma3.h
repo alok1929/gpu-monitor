@@ -5,6 +5,8 @@
 
 namespace myllama {
 
+struct KvCache;
+
 struct DecoderLayerDebug {
     ggml_tensor * attn_norm_out = nullptr;
     ggml_tensor * Q_rope        = nullptr;
@@ -52,13 +54,17 @@ struct gemma3_model : Model {
     // Full prefill forward → logits [n_vocab, n_tokens] (last column = next-token distribution).
     ggml_tensor * build_forward_graph(ggml_context * ctx, ggml_cgraph * gf,
                                       ggml_tensor * embd_in, ggml_tensor * pos,
-                                      ggml_tensor * mask_sliding, ggml_tensor * mask_global) const;
+                                      ggml_tensor * mask_sliding, ggml_tensor * mask_global,
+                                      KvCache * kv = nullptr, int n_kv = 0,
+                                      ggml_tensor * kv_idxs = nullptr) const;
 
     // One transformer block: hidden_in -> hidden_out ([n_embd, n_tokens]).
     ggml_tensor * build_decoder_layer_graph(ggml_context * ctx, ggml_cgraph * gf,
                                           ggml_tensor * hidden_in, ggml_tensor * pos,
                                           ggml_tensor * mask_sliding, ggml_tensor * mask_global,
-                                          int layer_index, DecoderLayerDebug * dbg = nullptr) const;
+                                          int layer_index, DecoderLayerDebug * dbg = nullptr,
+                                          KvCache * kv = nullptr, int n_kv = 0,
+                                          ggml_tensor * kv_idxs = nullptr) const;
 };
 
 bool gemma3_load(gemma3_model & model, const ModelParams & mp);

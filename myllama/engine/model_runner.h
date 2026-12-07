@@ -2,6 +2,7 @@
 
 #include "config.h"
 #include "engine/generate_options.h"
+#include "engine/kv_cache.h"
 #include "models/gemma3.h"
 #include "tokenizer/vocab.h"
 
@@ -16,6 +17,7 @@ struct ModelRunner {
 
     ggml_backend_t backend = nullptr;
     ggml_gallocr_t galloc  = nullptr;
+    KvCache        kv;
     std::vector<char> graph_mem;
 
     void init(const gemma3_model & m, const ContextParams & cp_);

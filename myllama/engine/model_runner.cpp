@@ -36,19 +36,20 @@ static size_t forward_graph_mem_size() {
     return ggml_tensor_overhead() * n + ggml_graph_overhead_custom(n, false);
 }
 
-static void build_attn_masks(int n_tokens, int sliding_window,
-                             std::vector<float> & mask_global,
-                             std::vector<float> & mask_sliding) {
-    const size_t n = (size_t) n_tokens * n_tokens;
+static void build_attn_masks_kv(int n_q, int n_kv, int query_pos_start, int sliding_window,
+                                std::vector<float> & mask_global,
+                                std::vector<float> & mask_sliding) {
+    const size_t n = (size_t) n_q * n_kv;
     mask_global.assign(n, 0.0f);
     mask_sliding.assign(n, 0.0f);
-    for (int i = 0; i < n_tokens; i++) {
-        for (int j = 0; j < n_tokens; j++) {
-            const size_t ij = (size_t) i * n_tokens + j;
-            if (j > i) {
+    for (int i = 0; i < n_q; i++) {
+        const int qi = query_pos_start + i;
+        for (int j = 0; j < n_kv; j++) {
+            const size_t ij = (size_t) i * n_kv + j;
+            if (j > qi) {
                 mask_global[ij] = -INFINITY;
                 mask_sliding[ij] = -INFINITY;
-            } else if (i - j >= sliding_window) {
+            } else if (qi - j >= sliding_window) {
                 mask_sliding[ij] = -INFINITY;
             }
         }
@@ -62,10 +63,15 @@ void ModelRunner::init(const gemma3_model & m, const ContextParams & cp_) {
     ggml_backend_cpu_set_n_threads(backend, cp.n_threads);
     galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
     graph_mem.resize(graph_mem_size());
-    MYLLAMA_LOG("runner: CPU backend, threads=%d", cp.n_threads);
+    const auto & hp = model->hparams;
+    const int n_embd_kv = hp.head_dim * hp.n_head_kv;
+    kv.init(backend, hp.n_layer, cp.n_ctx, n_embd_kv);
+    MYLLAMA_LOG("runner: CPU backend, threads=%d | KV cache layers=%d ctx=%d embd_kv=%d",
+                cp.n_threads, hp.n_layer, cp.n_ctx, n_embd_kv);
 }
 
 void ModelRunner::free() {
+    kv.free();
     if (galloc) { ggml_gallocr_free(galloc); galloc = nullptr; }
     if (backend) { ggml_backend_free(backend); backend = nullptr; }
     model = nullptr;
@@ -271,6 +277,74 @@ void ModelRunner::trace_forward_stack(const std::vector<int32_t> & tokens,
     }
 }
 
+static int32_t run_forward_kv(ModelRunner & runner,
+                              const std::vector<int32_t> & chunk_tokens,
+                              int pos_start, int n_past, int n_kv,
+                              int decode_step, const GenerateOptions & opt,
+                              const Vocab & vocab) {
+    const gemma3_model * model = runner.model;
+    const auto & hp = model->hparams;
+    const int n_chunk = (int) chunk_tokens.size();
+
+    std::vector<float> embd((size_t) hp.n_embd * n_chunk);
+    model->embed_tokens(chunk_tokens.data(), n_chunk, embd.data());
+
+    std::vector<int32_t> positions(n_chunk);
+    for (int i = 0; i < n_chunk; i++) positions[i] = pos_start + i;
+
+    std::vector<int64_t> kv_row_idxs(n_chunk);
+    for (int i = 0; i < n_chunk; i++) kv_row_idxs[i] = (int64_t) (n_past + i);
+
+    std::vector<float> mask_global;
+    std::vector<float> mask_sliding;
+    build_attn_masks_kv(n_chunk, n_kv, pos_start, hp.sliding_window, mask_global, mask_sliding);
+
+    std::vector<char> fgraph_mem(forward_graph_mem_size());
+    ggml_init_params ip = { forward_graph_mem_size(), fgraph_mem.data(), /*no_alloc=*/true };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx, forward_graph_nodes_budget(), false);
+
+    ggml_tensor * inp_embd = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hp.n_embd, n_chunk);
+    ggml_set_input(inp_embd);
+    ggml_tensor * inp_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_chunk);
+    ggml_set_input(inp_pos);
+    ggml_tensor * in_mask_sliding = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_kv, n_chunk);
+    ggml_set_input(in_mask_sliding);
+    ggml_tensor * in_mask_global  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_kv, n_chunk);
+    ggml_set_input(in_mask_global);
+    ggml_tensor * inp_kv_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_chunk);
+    ggml_set_input(inp_kv_idxs);
+
+    ggml_tensor * logits = model->build_forward_graph(ctx, gf, inp_embd, inp_pos,
+                                                      in_mask_sliding, in_mask_global,
+                                                      &runner.kv, n_kv, inp_kv_idxs);
+
+    if (!ggml_gallocr_alloc_graph(runner.galloc, gf)) {
+        MYLLAMA_ABORT("forward graph alloc failed (chunk=%d n_kv=%d)", n_chunk, n_kv);
+    }
+
+    ggml_backend_tensor_set(inp_embd, embd.data(), 0, embd.size() * sizeof(float));
+    ggml_backend_tensor_set(inp_pos, positions.data(), 0, positions.size() * sizeof(int32_t));
+    ggml_backend_tensor_set(in_mask_sliding, mask_sliding.data(), 0, mask_sliding.size() * sizeof(float));
+    ggml_backend_tensor_set(in_mask_global, mask_global.data(), 0, mask_global.size() * sizeof(float));
+    ggml_backend_tensor_set(inp_kv_idxs, kv_row_idxs.data(), 0, kv_row_idxs.size() * sizeof(int64_t));
+
+    if (ggml_backend_graph_compute(runner.backend, gf) != GGML_STATUS_SUCCESS) {
+        MYLLAMA_ABORT("forward graph compute failed");
+    }
+
+    if (trace_enabled(opt)) {
+        FILE * log_dup = (opt.verbose && opt.log_file) ? opt.log_file : nullptr;
+        FILE * primary = opt.verbose ? stdout : opt.log_file;
+        lm_head_log_decode_step(primary, runner.backend, logits, vocab, opt.log_top_k, decode_step,
+                                pos_start + n_chunk - 1, log_dup);
+    }
+
+    const int32_t next = lm_head_greedy_last(runner.backend, logits);
+    ggml_free(ctx);
+    return next;
+}
+
 std::string ModelRunner::generate_greedy(const Vocab & vocab, const std::string & prompt,
                                         const GenerateOptions & opt) {
     const auto & hp = model->hparams;
@@ -283,86 +357,46 @@ std::string ModelRunner::generate_greedy(const Vocab & vocab, const std::string 
         log_tokenization(vocab, tokens, opt);
     }
 
-    std::vector<char> fgraph_mem(forward_graph_mem_size());
+    kv.clear();
+    if ((int) n_prompt_tokens >= cp.n_ctx) {
+        MYLLAMA_ABORT("prompt length %zu >= n_ctx %d", n_prompt_tokens, cp.n_ctx);
+    }
 
-    for (int step = 0; step < max_new_tokens; step++) {
-        const int n_tokens = (int) tokens.size();
-        if (n_tokens >= cp.n_ctx) break;
-
-        if (trace_enabled(opt)) {
-            trace_printf(opt, ">>> running forward pass for decode step %d / up to %d new tokens (seq_len=%d) ...\n",
-                         step, max_new_tokens, n_tokens);
-        }
-
-        std::vector<float> embd((size_t) hp.n_embd * n_tokens);
-        model->embed_tokens(tokens.data(), n_tokens, embd.data());
-
-        std::vector<int32_t> positions(n_tokens);
-        for (int i = 0; i < n_tokens; i++) positions[i] = i;
-
+    if (trace_enabled(opt) && max_new_tokens > 0) {
+        const int n_prompt = (int) n_prompt_tokens;
         std::vector<float> mask_global;
         std::vector<float> mask_sliding;
-        build_attn_masks(n_tokens, hp.sliding_window, mask_global, mask_sliding);
-
-        std::vector<float> stacked_hidden;
-        const bool use_stacked = trace_enabled(opt) && step == 0;
-        if (use_stacked) {
-            trace_forward_stack(tokens, mask_global, mask_sliding, opt, &stacked_hidden);
+        build_attn_masks_kv(n_prompt, n_prompt, 0, hp.sliding_window, mask_global, mask_sliding);
+        trace_printf(opt, ">>> KV cache: prefill prompt (%d tokens), then decode with 1-token forwards\n",
+                     n_prompt);
+        if (opt.verbose || opt.log_file) {
+            trace_forward_stack(tokens, mask_global, mask_sliding, opt, nullptr);
         }
+    }
 
-        ggml_init_params ip = { forward_graph_mem_size(), fgraph_mem.data(), /*no_alloc=*/true };
-        ggml_context * ctx = ggml_init(ip);
-        const int node_budget = use_stacked ? 256 : forward_graph_nodes_budget();
-        ggml_cgraph * gf = ggml_new_graph_custom(ctx, node_budget, false);
+    for (int step = 0; step < max_new_tokens; step++) {
+        const bool is_prefill = (step == 0);
+        const int n_chunk = is_prefill ? (int) n_prompt_tokens : 1;
+        const int n_past = kv.n_past;
+        const int pos_start = n_past;
+        const int n_kv = n_past + n_chunk;
 
-        ggml_tensor * logits = nullptr;
-        if (use_stacked && stacked_hidden.size() == embd.size()) {
-            trace_printf(opt, ">>> LM head on final hidden from stack trace (same as fused forward) ...\n");
-            ggml_tensor * inp_h = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hp.n_embd, n_tokens);
-            ggml_set_input(inp_h);
-            logits = lm_head_logits(ctx, gf, inp_h, model->output_norm, model->output, hp.rms_eps);
-            if (!ggml_gallocr_alloc_graph(galloc, gf)) {
-                MYLLAMA_ABORT("lm_head alloc failed");
-            }
-            ggml_backend_tensor_set(inp_h, stacked_hidden.data(), 0, stacked_hidden.size() * sizeof(float));
-        } else {
-            ggml_tensor * inp_embd = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hp.n_embd, n_tokens);
-            ggml_set_input(inp_embd);
-            ggml_tensor * inp_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_tokens);
-            ggml_set_input(inp_pos);
-            ggml_tensor * in_mask_sliding = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_tokens, n_tokens);
-            ggml_set_input(in_mask_sliding);
-            ggml_tensor * in_mask_global  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_tokens, n_tokens);
-            ggml_set_input(in_mask_global);
-
-            logits = model->build_forward_graph(ctx, gf, inp_embd, inp_pos,
-                                                in_mask_sliding, in_mask_global);
-
-            if (!ggml_gallocr_alloc_graph(galloc, gf)) {
-                MYLLAMA_ABORT("forward graph alloc failed (n_tokens=%d)", n_tokens);
-            }
-
-            ggml_backend_tensor_set(inp_embd, embd.data(), 0, embd.size() * sizeof(float));
-            ggml_backend_tensor_set(inp_pos, positions.data(), 0, positions.size() * sizeof(int32_t));
-            ggml_backend_tensor_set(in_mask_sliding, mask_sliding.data(), 0,
-                                    mask_sliding.size() * sizeof(float));
-            ggml_backend_tensor_set(in_mask_global, mask_global.data(), 0,
-                                    mask_global.size() * sizeof(float));
-        }
-
-        if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
-            MYLLAMA_ABORT("forward graph compute failed");
-        }
+        if (n_kv > cp.n_ctx) break;
 
         if (trace_enabled(opt)) {
-            FILE * log_dup = (opt.verbose && opt.log_file) ? opt.log_file : nullptr;
-            FILE * primary = opt.verbose ? stdout : opt.log_file;
-            lm_head_log_decode_step(primary, backend, logits, vocab, opt.log_top_k, step, n_tokens,
-                                    log_dup);
+            trace_printf(opt, ">>> %s (chunk=%d n_past=%d n_kv=%d) step %d / %d ...\n",
+                         is_prefill ? "prefill" : "decode", n_chunk, n_past, n_kv, step, max_new_tokens);
         }
 
-        const int32_t next = lm_head_greedy_last(backend, logits);
-        ggml_free(ctx);
+        std::vector<int32_t> chunk;
+        if (is_prefill) {
+            chunk = tokens;
+        } else {
+            chunk.push_back(tokens.back());
+        }
+
+        const int32_t next = run_forward_kv(*this, chunk, pos_start, n_past, n_kv, step, opt, vocab);
+        kv.n_past = n_kv;
 
         if (vocab.eos_id >= 0 && next == vocab.eos_id) {
             if (trace_enabled(opt)) {
