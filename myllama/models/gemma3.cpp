@@ -240,4 +240,4 @@ ggml_tensor * gemma3_model::build_forward_graph(ggml_context * ctx, ggml_cgraph 
     return lm_head_logits(ctx, gf, inpL, output_norm, output, hp.rms_eps);
 }
 
-} // namespace myllama
+} // namespace myllamaa
