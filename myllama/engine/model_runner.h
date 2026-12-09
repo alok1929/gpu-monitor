@@ -2,7 +2,7 @@
 
 #include "config.h"
 #include "engine/generate_options.h"
-#include "engine/kv_cache.h"
+#include "engine/services/kv_cache/kv_cache.h"
 #include "models/gemma3.h"
 #include "tokenizer/vocab.h"
 
@@ -10,6 +10,9 @@
 #include "ggml-alloc.h"
 
 namespace myllama {
+
+struct BatchSequence;
+struct BatchForwardResult;
 
 struct ModelRunner {
     const gemma3_model * model = nullptr;
@@ -19,6 +22,7 @@ struct ModelRunner {
     ggml_gallocr_t galloc  = nullptr;
     KvCache        kv;
     std::vector<char> graph_mem;
+    std::vector<char> forward_graph_mem;
 
     void init(const gemma3_model & m, const ContextParams & cp_);
     void free();
@@ -30,6 +34,15 @@ struct ModelRunner {
     // Greedy continuation (new tokens only as SentencePiece pieces).
     std::string generate_greedy(const Vocab & vocab, const std::string & prompt,
                                 const GenerateOptions & opt = {});
+
+    // Run tokens at positions [kv_pos(), kv_pos()+n) and keep their K/V; returns next-token logits.
+    std::vector<float> append_tokens(const std::vector<int32_t> & tokens);
+    int  kv_pos() const { return kv.n_past; }
+    void kv_clear() { kv.clear(); }
+    // Forget everything after n_past (a prefix checkpoint); later appends overwrite those slots.
+    void kv_rollback(int n_past);
+
+    BatchForwardResult forward_continuous_batch(const std::vector<BatchSequence> & seqs);
 
 private:
     void log_tokenization(const Vocab & vocab, const std::vector<int32_t> & tokens,

@@ -1,9 +1,9 @@
 #include "models/gemma3.h"
-#include "engine/kv_cache.h"
+#include "engine/services/kv_cache/kv_cache.h"
 #include "utils/gguf.h"
 #include "common.h"
 #include "layers/ops.h"
-#include "layers/attention.h"
+#include "layers/attention/attention.h"
 #include "layers/lm_head.h"
 
 #include <cmath>
@@ -161,7 +161,8 @@ ggml_tensor * gemma3_model::build_decoder_layer_graph(ggml_context * ctx, ggml_c
                                                       int layer_index,
                                                       DecoderLayerDebug * dbg,
                                                       KvCache * kv, int n_kv,
-                                                      ggml_tensor * kv_idxs) const {
+                                                      ggml_tensor * kv_write_idxs,
+                                                      ggml_tensor * kv_gather_idxs) const {
     const auto & hp = hparams;
     const int hd = hp.head_dim;
     const int n_head = hp.n_head;
@@ -196,10 +197,10 @@ ggml_tensor * gemma3_model::build_decoder_layer_graph(ggml_context * ctx, ggml_c
 
     ggml_tensor * mask = is_gemma3_global_layer(layer_index) ? mask_global : mask_sliding;
     ggml_tensor * attn_probs = nullptr;
-    if (kv && kv_idxs) {
-        cur = build_attention_cached(ctx, gf, Q, K, V, kv->k[layer_index], kv->v[layer_index],
-                                     kv_idxs, mask, n_kv, hd, n_head, n_head_kv, kq_scale,
-                                     dbg ? &attn_probs : nullptr);
+    if (kv && kv_write_idxs && kv_gather_idxs) {
+        cur = build_attention_paged(ctx, gf, Q, K, V, kv->k_layer(layer_index), kv->v_layer(layer_index),
+                                    kv_write_idxs, kv_gather_idxs, mask, n_kv, hd, n_head, n_head_kv, kq_scale,
+                                    dbg ? &attn_probs : nullptr);
     } else {
         cur = build_attention_prefill(ctx, gf, Q, K, V, mask, hd, n_head, n_head_kv, kq_scale,
                                       dbg ? &attn_probs : nullptr);
@@ -227,14 +228,26 @@ ggml_tensor * gemma3_model::build_forward_graph(ggml_context * ctx, ggml_cgraph 
                                                 ggml_tensor * mask_sliding,
                                                 ggml_tensor * mask_global,
                                                 KvCache * kv, int n_kv,
-                                                ggml_tensor * kv_idxs) const {
+                                                ggml_tensor * kv_write_idxs,
+                                                ggml_tensor * kv_gather_idxs,
+                                                ggml_tensor * logits_col_idxs) const {
     const auto & hp = hparams;
 
     ggml_tensor * inpL = ggml_scale(ctx, embd_in, sqrtf((float) hp.n_embd));
 
     for (int il = 0; il < hp.n_layer; il++) {
         inpL = build_decoder_layer_graph(ctx, gf, inpL, pos, mask_sliding, mask_global, il, nullptr,
-                                         kv, n_kv, kv_idxs);
+                                         kv, n_kv, kv_write_idxs, kv_gather_idxs);
+    }
+
+    if (logits_col_idxs) {
+        inpL = ggml_get_rows(ctx, inpL, logits_col_idxs);
+    } else {
+        const int64_t n_tokens = inpL->ne[1];
+        if (n_tokens > 1) {
+            inpL = ggml_view_2d(ctx, inpL, inpL->ne[0], 1, inpL->nb[1],
+                                (size_t) (n_tokens - 1) * inpL->nb[1]);
+        }
     }
 
     return lm_head_logits(ctx, gf, inpL, output_norm, output, hp.rms_eps);

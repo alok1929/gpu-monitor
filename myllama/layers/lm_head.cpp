@@ -48,20 +48,6 @@ int32_t lm_head_greedy_last(ggml_backend_t backend, ggml_tensor * logits) {
     return best;
 }
 
-std::vector<int32_t> lm_head_top_k_last(ggml_backend_t backend, ggml_tensor * logits, int k) {
-    const std::vector<float> v = read_logits_last_col(backend, logits);
-    if (k <= 0) return {};
-    k = std::min(k, (int) v.size());
-
-    std::vector<int32_t> idx((size_t) v.size());
-    for (int32_t i = 0; i < (int32_t) v.size(); i++) idx[i] = i;
-    std::partial_sort(idx.begin(), idx.begin() + k, idx.end(), [&](int32_t a, int32_t b) {
-        return v[a] > v[b];
-    });
-    idx.resize((size_t) k);
-    return idx;
-}
-
 static void lm_head_print_decode_step(FILE * out, const std::vector<float> & logits_col,
                                       const std::vector<float> & probs, int32_t greedy,
                                       const std::vector<int32_t> & top_ids, const Vocab & vocab,

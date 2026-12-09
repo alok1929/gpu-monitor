@@ -34,9 +34,17 @@ void Vocab::load(const GgufFile & gf) {
                 id_to_token.size(), bos_id, (int) add_bos);
 }
 
-std::vector<int32_t> Vocab::tokenize(const std::string & text) const {
+std::vector<int32_t> Vocab::tokenize(const std::string & raw, bool add_special) const {
     std::vector<int32_t> out;
-    if (add_bos && bos_id >= 0) out.push_back(bos_id);
+    if (add_special && add_bos && bos_id >= 0) out.push_back(bos_id);
+
+    // SentencePiece normalization: spaces are stored as U+2581 in the vocab.
+    std::string text;
+    text.reserve(raw.size() + raw.size() / 2);
+    for (char ch : raw) {
+        if (ch == ' ') text += "\xe2\x96\x81";
+        else           text.push_back(ch);
+    }
 
     size_t pos = 0;
     while (pos < text.size()) {
@@ -67,7 +75,7 @@ std::string Vocab::token_to_piece(int32_t id) const {
 }
 
 std::string Vocab::wrap_user_prompt(const std::string & user_message) const {
-    return "<start_of_turn>user\n" + user_message + "\n<start_of_turn>model\n";
+    return "<start_of_turn>user\n" + user_message + "<end_of_turn>\n<start_of_turn>model\n";
 }
 
 std::string Vocab::pieces_to_text(const std::string & pieces) const {

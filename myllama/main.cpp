@@ -6,11 +6,12 @@
 #include "engine/generate_options.h"
 #include "tokenizer/vocab.h"
 #include "utils/gguf.h"
+#include "engine/services/kv_cache/continuous_batch.h"
+#include "tools/bench.h"
 #include "common.h"
 
 using namespace myllama;
 
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -28,8 +29,12 @@ static void print_usage(const char * argv0) {
             "  %s --trace-all-layers         Log all 26 blocks on first decode step\n"
             "  %s --log [file.txt]          Dump trace to file (default: myllama-trace.txt)\n"
             "  %s --no-log-file             Do not write a trace file\n"
+            "  %s --bench N                 Time greedy generation of N tokens\n"
+            "  %s --bench-prefix            Compare prefix-cached vs full re-prefill classification\n"
+            "  %s --bench-batch             Paged KV + continuous batching vs sequential forwards\n"
+            "  %s --bench-requests          Five-column harmonization API vs sequential (auto concurrency)\n"
             "\nDefault model: models/gemma-3-1b-it-Q4_K_M.gguf\n",
-            argv0, argv0, argv0, argv0, argv0, argv0, argv0);
+            argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0);
 }
 
 int main(int argc, char ** argv) {
@@ -40,6 +45,9 @@ int main(int argc, char ** argv) {
     bool trace_all_layers = false;
     bool no_log_file = false;
     int bench_new_tokens = 0;
+    bool bench_prefix = false;
+    bool bench_batch     = false;
+    bool bench_requests  = false;
     std::string log_path = "myllama-trace.txt";
     const char * path = default_path;
 
@@ -63,6 +71,12 @@ int main(int argc, char ** argv) {
             if (i + 1 < argc) {
                 bench_new_tokens = std::atoi(argv[++i]);
             }
+        } else if (a == "--bench-prefix") {
+            bench_prefix = true;
+        } else if (a == "--bench-batch") {
+            bench_batch = true;
+        } else if (a == "--bench-requests") {
+            bench_requests = true;
         } else if (a == "-h" || a == "--help") {
             print_usage(argv[0]);
             return 0;
@@ -92,19 +106,20 @@ int main(int argc, char ** argv) {
     ModelRunner runner;
     runner.init(*gemma, cp);
 
+    if (bench_prefix) {
+        return run_prefix_bench(runner, vocab);
+    }
+
+    if (bench_batch) {
+        return run_continuous_batch_bench(runner, vocab);
+    }
+
+    if (bench_requests) {
+        return run_requests_bench(runner, vocab);
+    }
+
     if (bench_new_tokens > 0) {
-        GenerateOptions go;
-        go.verbose        = false;
-        go.max_new_tokens = bench_new_tokens;
-        const std::string prompt = vocab.wrap_user_prompt("The capital of France is");
-        const auto t0 = std::chrono::steady_clock::now();
-        const std::string out = runner.generate_greedy(vocab, prompt, go);
-        const auto t1 = std::chrono::steady_clock::now();
-        const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        fprintf(stderr, "bench: %d new tokens in %.1f ms (%.2f ms/token)\n",
-                bench_new_tokens, ms, ms / bench_new_tokens);
-        fprintf(stderr, "bench: %zu output chars\n", out.size());
-        return 0;
+        return run_generate_bench(runner, vocab, bench_new_tokens);
     }
 
     if (trace) {

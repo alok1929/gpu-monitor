@@ -21,7 +21,8 @@ struct Vocab {
     void load(const GgufFile & gf);
 
     // Longest-prefix match over the vocab (Gemma GGUF has no BPE merges list).
-    std::vector<int32_t> tokenize(const std::string & text) const;
+    // add_special=false skips BOS (for suffixes appended after a cached prefix).
+    std::vector<int32_t> tokenize(const std::string & text, bool add_special = true) const;
     std::string token_to_piece(int32_t id) const;
 
     // Gemma-3-IT: user turn wrapper from the model card chat template.
