@@ -302,7 +302,7 @@ def main() -> int:
         "| Item | Ran? |",
         "|------|------|",
         f"| Fake Stage 4 concurrent grid | yes (this script) |",
-        f"| Real Gemma via myllama server | {'yes' if base else 'no — start with --serve'} |",
+        f"| Real Gemma via myllama server | {'yes' if base else 'no — start python -m myllama_server'} |",
         "| pytest harness A–J (fake) | see `tests/test_stage4_metadata_autofill_harness.py` |",
         "| DB/API TestClient | not required for this script |",
         "",

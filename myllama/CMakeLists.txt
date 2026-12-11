@@ -33,7 +33,6 @@ set(MYLLAMA_SOURCES
     engine/services/prefix_cache/prefix_cache.cpp
     engine/services/prefix_cache/reusable_prefix_cache.cpp
     engine/services/log_sink/log_sink.cpp
-    server/openai_server.cpp
     tools/dhara_bench.cpp
     tools/dhara_autofill_embed.cpp
     tools/dhara_autofill_bench.cpp
@@ -182,5 +181,4 @@ if(MYLLAMA_BUILD_PYTHON)
     endif()
 endif()
 
-# Keep CLI binary linked with engine runtime sources when present (optional reuse).
-# openai_server.cpp remains the C++ --serve path; FastAPI uses myllama_engine.
+# OpenAI HTTP API is FastAPI + pybind myllama_engine (python/myllama_server).

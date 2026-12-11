@@ -18,7 +18,7 @@ A small, readable inference engine for **Gemma 3 1B IT** (GGUF, Q4_K_M) built di
 
 myllama is both:
 
-1. A standalone C++ inference engine (`./build/myllama`, including `--serve`).
+1. A standalone C++ inference engine (`./build/myllama` — chat, benches, traces).
 2. An OpenAI-compatible model-serving runtime through FastAPI + pybind11.
 
 ## Requirements
@@ -103,8 +103,6 @@ Useful flags / env vars:
 | `--prefix-cache` / `MYLLAMA_PREFIX_CACHE` | Enable reusable prefix cache |
 | `--max-active` | Max sequences per scheduler batch |
 | `--kv-initial-blocks` | KV pool warm size |
-
-The C++ CLI `--serve` path remains available for a minimal POSIX HTTP server without Python.
 
 ## Health / models / metrics
 
@@ -196,7 +194,7 @@ API tests use a deterministic fake engine. Real Gemma checks: start the server a
 - **Unknown model**: alias must match `--model-alias` / `DHARA_SELF_HOSTED_MODEL`.
 - **`batch_peak` stays 1**: CPU waves may still serialize decode; HTTP concurrency alone is not proof
   of fused batching — trust scheduler metrics.
-- **Port in use**: change `--port` or stop the existing `./build/myllama --serve` process.
+- **Port in use**: change `--port` or stop the existing `python -m myllama_server` process.
 
 ## Commands
 
@@ -348,7 +346,6 @@ myllama/
       batch_inference/        BatchInference: N requests, auto concurrency, label logits
       prefix_cache/           PrefixClassifier + ReusablePrefixCache (cross-request KV reuse)
       log_sink/               trace_printf: send trace lines to stdout and/or the log file
-  server/openai_server.*      Minimal C++ `--serve` OpenAI HTTP (no Python)
   python/myllama_server/      FastAPI OpenAI API; pybind module `myllama_engine`
 
   layers/                     Graph building blocks

@@ -1,6 +1,6 @@
 # myllama FastAPI serving architecture
 
-## Existing C++ baseline (before FastAPI)
+## C++ inference core
 
 | Piece | Role |
 |-------|------|
@@ -8,11 +8,11 @@
 | `PagedKvPool` | Refcounted KV blocks |
 | `ContinuousScheduler` | FIFO admit → chunked prefill → batch decode |
 | `ReusablePrefixCache` | Exact token-prefix reuse across requests |
-| `server/openai_server.cpp` (`--serve`) | Minimal POSIX HTTP; concurrent accept, scheduler-owned batch |
+| `MyLlamaEngine` | Shared engine + dedicated worker thread (pybind surface) |
 
-CLI `--serve` remains available. FastAPI is the preferred production HTTP layer.
+HTTP serving is **only** via FastAPI (`python -m myllama_server`). There is no C++ HTTP server.
 
-## Target layout
+## Layout
 
 ```text
 Clients (DHARA / OpenAI SDK / curl)
@@ -21,8 +21,8 @@ Clients (DHARA / OpenAI SDK / curl)
   myllama_server (FastAPI + Uvicorn)
         |  in-process pybind11
         v
-  MyLlamaEngine (C++)
-        |  dedicated worker thread
+  MyLlamaEngine (C++ worker thread)
+        |
         v
   ContinuousScheduler + PagedKvPool + ReusablePrefixCache + ModelRunner
 ```
@@ -73,4 +73,3 @@ Optional Stage 4 pytest: `MYLLAMA_BASE_URL=http://127.0.0.1:8080/v1 pytest -m re
 
 - Sampling is greedy; `temperature` / `top_p` / `stop` are accepted but not fully applied yet.
 - Prefill/decode ms on `/metrics` reflect the **last** scheduler batch, not lifetime sums.
-- C++ `--serve` remains a separate non-streaming HTTP path.

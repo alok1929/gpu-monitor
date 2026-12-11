@@ -11,7 +11,6 @@
 #include "tools/bench.h"
 #include "tools/dhara_bench.h"
 #include "tools/dhara_autofill_bench.h"
-#include "server/openai_server.h"
 #include "common.h"
 
 using namespace myllama;
@@ -60,14 +59,11 @@ static void print_usage(const char * argv0) {
             "  %s --prefix-cache-max N      Max prefix-cache entries (default 64)\n"
             "  %s --profile-layers          Per-layer prefill/decode timing\n"
             "  %s --dump-tokens FILE        Tokenize FILE (BOS) and print ids; exit\n"
-            "  %s --serve                   OpenAI-compatible HTTP server (/v1/chat/completions)\n"
-            "  %s --port N                  Server port (default 8080)\n"
-            "  %s --host ADDR               Server bind address (default 127.0.0.1)\n"
-            "  %s --model-alias NAME        Chat model id for DHARA (default gemma3:1b)\n"
-            "\nDefault model: models/gemma-3-1b-it-Q4_K_M.gguf\n",
+            "\nDefault model: models/gemma-3-1b-it-Q4_K_M.gguf\n"
+            "OpenAI HTTP API: PYTHONPATH=python python -m myllama_server (see README)\n",
             argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0,
             argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0,
-            argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0);
+            argv0, argv0, argv0, argv0, argv0, argv0);
 }
 
 int main(int argc, char ** argv) {
@@ -100,10 +96,6 @@ int main(int argc, char ** argv) {
     bool enable_prefix_cache = false;
     int  prefix_cache_max = 64;
     bool profile_layers = false;
-    bool serve = false;
-    int  serve_port = 8080;
-    std::string serve_host = "127.0.0.1";
-    std::string model_alias = "gemma3:1b";
     std::string dump_tokens_path;
     std::string log_path = "myllama-trace.txt";
     std::string context_path;
@@ -183,14 +175,6 @@ int main(int argc, char ** argv) {
             profile_layers = true;
         } else if (a == "--dump-tokens") {
             if (i + 1 < argc) dump_tokens_path = argv[++i];
-        } else if (a == "--serve") {
-            serve = true;
-        } else if (a == "--port") {
-            if (i + 1 < argc) serve_port = std::atoi(argv[++i]);
-        } else if (a == "--host") {
-            if (i + 1 < argc) serve_host = argv[++i];
-        } else if (a == "--model-alias") {
-            if (i + 1 < argc) model_alias = argv[++i];
         } else if (a == "-h" || a == "--help") {
             print_usage(argv[0]);
             return 0;
@@ -247,19 +231,6 @@ int main(int argc, char ** argv) {
 
     ModelRunner runner;
     runner.init(*gemma, cp);
-
-    if (serve) {
-        OpenAiServerConfig scfg;
-        scfg.host = serve_host;
-        scfg.port = serve_port > 0 ? serve_port : 8080;
-        scfg.model_alias = model_alias.empty() ? "gemma3:1b" : model_alias;
-        scfg.prefix_cache = enable_prefix_cache;
-        scfg.prefix_cache_max_entries = cp.prefix_cache_max_entries;
-        scfg.prefill_chunk = cp.prefill_chunk_size > 0 ? cp.prefill_chunk_size : 1024;
-        scfg.max_active = std::min(cp.max_slots, 8);
-        scfg.max_new_default = dhara_max_new > 0 ? dhara_max_new : 400;
-        return run_openai_server(runner, vocab, *gemma, scfg);
-    }
 
     if (bench_dhara_autofill) {
         DharaAutofillOptions aopt;
