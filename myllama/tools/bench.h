@@ -14,4 +14,7 @@ int run_prefix_bench(ModelRunner & runner, const Vocab & vocab);
 // Five harmonization-style requests; sequential prefix cache vs auto-concurrency batch API.
 int run_requests_bench(ModelRunner & runner, const Vocab & vocab);
 
+int run_bench_matrix(ModelRunner & runner, const Vocab & vocab);
+int run_bench_validate(ModelRunner & runner, const Vocab & vocab);
+
 } // namespace myllama

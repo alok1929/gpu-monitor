@@ -36,6 +36,7 @@ struct ModelRunner {
                                 const GenerateOptions & opt = {});
 
     // Run tokens at positions [kv_pos(), kv_pos()+n) and keep their K/V; returns next-token logits.
+    // Honors ContextParams::prefill_chunk_size when tokens.size() is large.
     std::vector<float> append_tokens(const std::vector<int32_t> & tokens);
     int  kv_pos() const { return kv.n_past; }
     void kv_clear() { kv.clear(); }
@@ -43,6 +44,18 @@ struct ModelRunner {
     void kv_rollback(int n_past);
 
     BatchForwardResult forward_continuous_batch(const std::vector<BatchSequence> & seqs);
+
+    // Prefill one chunk into an arbitrary slot (segmented batch of size 1).
+    std::vector<float> forward_slot_chunk(int slot, const std::vector<int32_t> & tokens, int pos_start);
+
+    // Shared-prefix API: prefill once, attach many sequences, release when done.
+    int  prefill_shared_prefix(const std::vector<int32_t> & tokens);
+    int  open_sequence(int prefix_id);
+    void close_sequence(int slot);
+    void release_prefix(int prefix_id);
+    int  prefix_len(int prefix_id) const;
+
+    void set_cpu_threads(int n_threads);
 
 private:
     void log_tokenization(const Vocab & vocab, const std::vector<int32_t> & tokens,

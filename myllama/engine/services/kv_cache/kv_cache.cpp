@@ -3,9 +3,10 @@
 
 namespace myllama {
 
-void KvCache::init(ggml_backend_t backend, int n_layer, int n_ctx, int n_embd_kv, int max_slots) {
+void KvCache::init(ggml_backend_t backend, int n_layer, int n_ctx, int n_embd_kv, int max_slots,
+                   PagedKvPoolConfig pool_cfg) {
     free();
-    pool.init(backend, n_layer, n_embd_kv, n_ctx, max_slots);
+    pool.init(backend, n_layer, n_embd_kv, n_ctx, max_slots, pool_cfg);
     slot = pool.alloc_slot();
     n_past = 0;
 }

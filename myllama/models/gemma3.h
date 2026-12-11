@@ -1,7 +1,10 @@
 #pragma once
 
+#include "layers/attention/attention.h"
 #include "models/model.h"
 #include "ggml.h"
+
+#include <vector>
 
 namespace myllama {
 
@@ -46,14 +49,18 @@ struct gemma3_model : Model {
                                 int layer_index,
                                 ggml_tensor ** out_q_rope, ggml_tensor ** out_k_rope) const;
 
-    // Forward over n_tokens → logits [n_vocab, 1] for the last position only (next-token distribution).
+    // Forward over n_tokens → logits. When segs is non-null, attention runs per segment
+    // (no cross-sequence QK). seg_masks_*[i] is [n_kv_i, n_q_i] for segment i.
     ggml_tensor * build_forward_graph(ggml_context * ctx, ggml_cgraph * gf,
                                       ggml_tensor * embd_in, ggml_tensor * pos,
                                       ggml_tensor * mask_sliding, ggml_tensor * mask_global,
                                       KvCache * kv = nullptr, int n_kv = 0,
                                       ggml_tensor * kv_write_idxs = nullptr,
                                       ggml_tensor * kv_gather_idxs = nullptr,
-                                      ggml_tensor * logits_col_idxs = nullptr) const;
+                                      ggml_tensor * logits_col_idxs = nullptr,
+                                      const std::vector<AttnSegment> * segs = nullptr,
+                                      const std::vector<ggml_tensor *> * seg_masks_sliding = nullptr,
+                                      const std::vector<ggml_tensor *> * seg_masks_global = nullptr) const;
 
     // One transformer block: hidden_in -> hidden_out ([n_embd, n_tokens]).
     ggml_tensor * build_decoder_layer_graph(ggml_context * ctx, ggml_cgraph * gf,
@@ -62,7 +69,10 @@ struct gemma3_model : Model {
                                           int layer_index, DecoderLayerDebug * dbg = nullptr,
                                           KvCache * kv = nullptr, int n_kv = 0,
                                           ggml_tensor * kv_write_idxs = nullptr,
-                                          ggml_tensor * kv_gather_idxs = nullptr) const;
+                                          ggml_tensor * kv_gather_idxs = nullptr,
+                                          const std::vector<AttnSegment> * segs = nullptr,
+                                          const std::vector<ggml_tensor *> * seg_masks_sliding = nullptr,
+                                          const std::vector<ggml_tensor *> * seg_masks_global = nullptr) const;
 };
 
 bool gemma3_load(gemma3_model & model, const ModelParams & mp);

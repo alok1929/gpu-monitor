@@ -15,18 +15,24 @@ set(MYLLAMA_SOURCES
     main.cpp
     inspect.cpp
     tools/bench.cpp
+    tools/bench_fixtures.cpp
+    tools/bench_matrix.cpp
     utils/gguf.cpp
     models/model.cpp
     models/gemma3.cpp
     tokenizer/vocab.cpp
     engine/model_runner.cpp
+    engine/prompt_build.cpp
     engine/tensor_debug.cpp
     engine/services/kv_cache/kv_cache.cpp
     engine/services/kv_cache/paged_kv_pool.cpp
     engine/services/kv_cache/continuous_batch.cpp
     engine/services/batch_inference/batch_inference.cpp
+    engine/services/batch_decode/batch_decode.cpp
+    engine/services/scheduler/continuous_scheduler.cpp
     engine/services/prefix_cache/prefix_cache.cpp
     engine/services/log_sink/log_sink.cpp
+    tools/dhara_bench.cpp
     layers/lm_head.cpp
     layers/attention/attention.cpp
     layers/attention/attention_mask.cpp
@@ -35,3 +41,26 @@ set(MYLLAMA_SOURCES
 add_executable(myllama ${MYLLAMA_SOURCES})
 target_include_directories(myllama PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ggml/include)
 target_link_libraries(myllama PRIVATE ggml ggml-base ggml-cpu)
+
+add_executable(test_paged_kv_pool
+    tests/test_paged_kv_pool.cpp
+    engine/services/kv_cache/paged_kv_pool.cpp
+)
+target_include_directories(test_paged_kv_pool PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ggml/include)
+target_link_libraries(test_paged_kv_pool PRIVATE ggml ggml-base ggml-cpu)
+
+add_executable(test_prompt_integrity
+    tests/test_prompt_integrity.cpp
+    engine/prompt_build.cpp
+    tokenizer/vocab.cpp
+    utils/gguf.cpp
+)
+target_include_directories(test_prompt_integrity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ggml/include)
+target_link_libraries(test_prompt_integrity PRIVATE ggml ggml-base ggml-cpu)
+
+enable_testing()
+add_test(NAME paged_kv_pool COMMAND test_paged_kv_pool)
+add_test(NAME prompt_integrity COMMAND test_prompt_integrity)
+
+# Optional local binary for chunked-prefill experiments (not a CTest by default).
+# Build with: cmake --build build --target test_chunked_prefill  (after adding sources if needed)

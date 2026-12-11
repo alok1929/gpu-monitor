@@ -1,0 +1,38 @@
+loading weights from models/gemma-3-1b-it-Q4_K_M.gguf ...
+model: Gemma-3-1B-It | layers=26 embd=1152 heads=4/1 head_dim=256 vocab=262144
+model: tied LM head (no output.weight; using token_embd.weight)
+model: weights loaded (340 tensors)
+vocab: 262144 tokens (longest-prefix tokenizer), bos=2 add_bos=1
+runner: CPU backend, threads=8 | paged KV slots=8 block=16 layers=26 ctx=4096
+
+========== BENCHMARK MATRIX (harmonization classify workload) ==========
+Model: Gemma3 1B Q4_K_M | CPU backend | n_ctx=4096 | default threads=8
+Workload: shared CSV prefix + per-column suffix; 1 output logit per request (no decode loop).
+Continuous decode batching across iterations: NOT IMPLEMENTED (generate_greedy is single-sequence).
+
+--- Single-request generation (prefill vs decode) ---
+prefill 19 tok: 102.5 ms (185.3 tok/s) TTFT=102.5 ms
+decode  63 tok: 1300.4 ms (48.4 tok/s agg) ITL avg 20.64 ms (48.4 tok/s per-req out)
+
+--- Classify strategies | concurrency sweep (threads=8) ---
+(null)                       | conc/thr | req | wall | aggregate tok/s | per-req | mask | RSS
+sequential_prefix_share      | conc= 1 thr=8 | req= 1 | wall   2895.3 ms | in  198.3 tok/s | out    0.3 tok/s (agg) |  2895.3 ms/req | mask   0.00 MiB (0 x 0) | RSS 896424 KiB
+sequential_full_prefill      | conc= 1 thr=8 | req= 1 | wall   2706.5 ms | in  212.1 tok/s | out    0.4 tok/s (agg) |  2706.5 ms/req | mask   0.00 MiB (0 x 0) | RSS 904320 KiB
+fused_unique_prefill         | conc= 1 thr=8 | req= 1 | wall    395.6 ms | in  222.5 tok/s | out    2.5 tok/s (agg) |   395.6 ms/req | mask   0.06 MiB (88 x 88) | RSS 909104 KiB
+sequential_prefix_share      | conc= 1 thr=8 | req= 2 | wall   3153.1 ms | in  204.6 tok/s | out    0.6 tok/s (agg) |  1576.5 ms/req | mask   0.00 MiB (0 x 0) | RSS 909104 KiB
+sequential_full_prefill      | conc= 1 thr=8 | req= 2 | wall   5254.8 ms | in  215.4 tok/s | out    0.4 tok/s (agg) |  2627.4 ms/req | mask   0.00 MiB (0 x 0) | RSS 909104 KiB
+fused_independent_slots      | conc= 2 thr=8 | req= 2 | wall   5808.5 ms | in  194.9 tok/s | out    0.3 tok/s (agg) |  2904.2 ms/req | mask   1.36 MiB (158 x 1132) | RSS 1007168 KiB
+fused_unique_prefill         | conc= 2 thr=8 | req= 2 | wall    726.5 ms | in  220.2 tok/s | out    2.8 tok/s (agg) |   363.2 ms/req | mask   0.20 MiB (160 x 160) | RSS 1007168 KiB
+sequential_prefix_share      | conc= 1 thr=8 | req= 4 | wall   4292.8 ms | in  197.1 tok/s | out    0.9 tok/s (agg) |  1073.2 ms/req | mask   0.00 MiB (0 x 0) | RSS 1007168 KiB
+sequential_full_prefill      | conc= 1 thr=8 | req= 4 | wall  11259.0 ms | in  204.9 tok/s | out    0.4 tok/s (agg) |  2814.7 ms/req | mask   0.00 MiB (0 x 0) | RSS 1007168 KiB
+fused_independent_slots      | conc= 2 thr=8 | req= 4 | wall  11503.4 ms | in  200.6 tok/s | out    0.3 tok/s (agg) |  2875.8 ms/req | mask   1.56 MiB (178 x 1152) | RSS 1012576 KiB
+fused_independent_slots      | conc= 4 thr=8 | req= 4 | wall  13596.0 ms | in  169.7 tok/s | out    0.3 tok/s (agg) |  3399.0 ms/req | mask   6.26 MiB (356 x 2304) | RSS 1199284 KiB
+fused_unique_prefill         | conc= 4 thr=8 | req= 4 | wall   1647.5 ms | in  220.3 tok/s | out    2.4 tok/s (agg) |   411.9 ms/req | mask   1.01 MiB (363 x 363) | RSS 1199700 KiB
+sequential_prefix_share      | conc= 1 thr=8 | req= 5 | wall   4796.4 ms | in  199.5 tok/s | out    1.0 tok/s (agg) |   959.3 ms/req | mask   0.00 MiB (0 x 0) | RSS 1199700 KiB
+sequential_full_prefill      | conc= 1 thr=8 | req= 5 | wall  13912.7 ms | in  208.8 tok/s | out    0.4 tok/s (agg) |  2782.5 ms/req | mask   0.00 MiB (0 x 0) | RSS 1199700 KiB
+fused_independent_slots      | conc= 2 thr=8 | req= 5 | wall  14642.8 ms | in  231.7 tok/s | out    0.3 tok/s (agg) |  2928.6 ms/req | mask   1.67 MiB (188 x 1162) | RSS 1200324 KiB
+fused_independent_slots      | conc= 4 thr=8 | req= 5 | wall  16405.2 ms | in  266.1 tok/s | out    0.3 tok/s (agg) |  3281.0 ms/req | mask   6.67 MiB (376 x 2324) | RSS 1200324 KiB
+fused_independent_slots      | conc= 5 thr=8 | req= 5 | wall  18450.0 ms | in  157.5 tok/s | out    0.3 tok/s (agg) |  3690.0 ms/req | mask  10.42 MiB (470 x 2905) | RSS 1307552 KiB
+fused_unique_prefill         | conc= 5 thr=8 | req= 5 | wall   2218.7 ms | in  214.1 tok/s | out    2.3 tok/s (agg) |   443.7 ms/req | mask   1.72 MiB (475 x 475) | RSS 1307968 KiB
+sequential_prefix_share      | conc= 1 thr=8 | req= 8 | wall   6361.9 ms | in  193.3 tok/s | out    1.3 tok/s (agg) |   795.2 ms/req | mask   0.00 MiB (0 x 0) | RSS 1307968 KiB
+sequent

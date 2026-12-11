@@ -3,12 +3,14 @@
 #include "engine/services/kv_cache/paged_kv_pool.h"
 #include "engine/services/log_sink/log_sink.h"
 #include "engine/services/kv_cache/continuous_batch.h"
+#include "layers/attention/attention.h"
 #include "layers/attention/attention_mask.h"
 #include "layers/lm_head.h"
 #include "common.h"
 
 #include "ggml-cpu.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <limits>
@@ -21,7 +23,8 @@ static bool trace_enabled(const GenerateOptions & opt) {
 }
 
 static int graph_nodes_budget() { return 128; }
-static int forward_graph_nodes_budget() { return 8192; }
+// Segmented attention adds nodes per sequence per layer; 8 seq * 26 layers needs headroom.
+static int forward_graph_nodes_budget() { return 24576; }
 static int layer_graph_nodes_budget() { return 512; }
 
 static size_t layer_graph_mem_size() {
@@ -49,9 +52,16 @@ void ModelRunner::init(const gemma3_model & m, const ContextParams & cp_) {
     forward_graph_mem.resize(forward_graph_mem_size());
     const auto & hp = model->hparams;
     const int n_embd_kv = hp.head_dim * hp.n_head_kv;
-    kv.init(backend, hp.n_layer, cp.n_ctx, n_embd_kv, 8);
-    MYLLAMA_LOG("runner: CPU backend, threads=%d | paged KV slots=8 block=%d layers=%d ctx=%d",
-                cp.n_threads, PagedKvPool::kBlockSize, hp.n_layer, cp.n_ctx);
+    PagedKvPoolConfig pc;
+    pc.initial_blocks = cp.kv_initial_blocks;
+    pc.grow_blocks    = cp.kv_grow_blocks;
+    pc.max_blocks     = cp.kv_max_blocks;
+    pc.max_bytes      = cp.kv_max_bytes;
+    kv.init(backend, hp.n_layer, cp.n_ctx, n_embd_kv, cp.max_slots, pc);
+    const PoolStats ps = kv.pool.stats();
+    MYLLAMA_LOG("runner: CPU backend, threads=%d | paged KV slots=%d block=%d layers=%d ctx=%d chunk=%d | kv_blocks=%d (initial cap)",
+                cp.n_threads, cp.max_slots, PagedKvPool::kBlockSize, hp.n_layer, cp.n_ctx,
+                cp.prefill_chunk_size, ps.current_capacity_blocks);
 }
 
 void ModelRunner::free() {
@@ -277,7 +287,12 @@ static int32_t run_forward_kv(ModelRunner & runner,
     std::vector<int32_t> positions(n_chunk);
     for (int i = 0; i < n_chunk; i++) positions[i] = pos_start + i;
 
-    runner.kv.pool.seq_commit(runner.kv.slot, n_kv);
+    if (!runner.kv.pool.seq_commit(runner.kv.slot, n_kv)) {
+        MYLLAMA_ABORT("run_forward_kv: KV allocation failed (seq_len=%d)", n_kv);
+    }
+    if (!runner.kv.pool.ensure_private(runner.kv.slot, pos_start, n_chunk)) {
+        MYLLAMA_ABORT("run_forward_kv: KV COW allocation failed");
+    }
 
     std::vector<int64_t> kv_write(n_chunk);
     std::vector<int32_t> kv_gather((size_t) n_kv);
@@ -345,17 +360,76 @@ static int32_t run_forward_kv(ModelRunner & runner,
 }
 
 std::vector<float> ModelRunner::append_tokens(const std::vector<int32_t> & tokens) {
-    const int n_past = kv.n_past;
-    const int n_kv   = n_past + (int) tokens.size();
     if (tokens.empty()) MYLLAMA_ABORT("append_tokens: empty chunk");
-    if (n_kv > cp.n_ctx) MYLLAMA_ABORT("append_tokens: %d tokens exceed n_ctx %d", n_kv, cp.n_ctx);
+    const int n_total = kv.n_past + (int) tokens.size();
+    if (n_total > cp.n_ctx) MYLLAMA_ABORT("append_tokens: %d tokens exceed n_ctx %d", n_total, cp.n_ctx);
 
     GenerateOptions quiet;
     quiet.verbose = false;
     std::vector<float> logits;
-    run_forward_kv(*this, tokens, n_past, n_past, n_kv, 0, quiet, nullptr, &logits);
-    kv.n_past = n_kv;
+
+    // Some ggml CPU attention shapes with tiny n_q after a mid-page split diverge
+    // numerically (argmax usually still matches). Keep chunks reasonably wide.
+    int chunk_lim = cp.prefill_chunk_size > 0 ? cp.prefill_chunk_size : (int) tokens.size();
+    if (cp.prefill_chunk_size > 0 && chunk_lim < 8) chunk_lim = 8;
+    int offset = 0;
+    while (offset < (int) tokens.size()) {
+        const int n_chunk = std::min(chunk_lim, (int) tokens.size() - offset);
+        std::vector<int32_t> chunk(tokens.begin() + offset, tokens.begin() + offset + n_chunk);
+        const int pos_start = kv.n_past;
+        const int n_kv = pos_start + n_chunk;
+        run_forward_kv(*this, chunk, pos_start, pos_start, n_kv, 0, quiet, nullptr, &logits);
+        kv.n_past = n_kv;
+        offset += n_chunk;
+    }
     return logits;
+}
+
+int ModelRunner::prefill_shared_prefix(const std::vector<int32_t> & tokens) {
+    if (tokens.empty()) MYLLAMA_ABORT("prefill_shared_prefix: empty");
+    // Use a dedicated slot so the default chat slot stays independent.
+    const int slot = kv.pool.alloc_slot();
+    const int saved = kv.slot;
+    const int saved_past = kv.n_past;
+    kv.slot = slot;
+    kv.n_past = 0;
+    append_tokens(tokens);
+    const int prefix_id = kv.pool.capture_prefix(slot);
+    // Drop the staging slot's page-table retains; registry keeps the prefix alive.
+    kv.pool.free_slot(slot);
+    kv.slot = saved;
+    kv.n_past = saved_past;
+    return prefix_id;
+}
+
+int ModelRunner::open_sequence(int prefix_id) {
+    const int slot = kv.pool.alloc_slot();
+    kv.pool.attach_prefix(slot, prefix_id);
+    return slot;
+}
+
+void ModelRunner::close_sequence(int slot) {
+    if (slot == kv.slot) {
+        kv.clear();
+        return;
+    }
+    kv.pool.free_slot(slot);
+}
+
+void ModelRunner::release_prefix(int prefix_id) {
+    kv.pool.release_prefix(prefix_id);
+}
+
+int ModelRunner::prefix_len(int prefix_id) const {
+    return kv.pool.prefix_token_len(prefix_id);
+}
+
+void ModelRunner::set_cpu_threads(int n_threads) {
+    if (n_threads < 1) n_threads = 1;
+    cp.n_threads = n_threads;
+    if (backend) {
+        ggml_backend_cpu_set_n_threads(backend, n_threads);
+    }
 }
 
 void ModelRunner::kv_rollback(int n_past) {
@@ -374,7 +448,10 @@ BatchForwardResult ModelRunner::forward_continuous_batch(const std::vector<Batch
     int n_tokens = 0;
     int n_kv_total = 0;
     std::vector<int> n_q_per_seq, n_kv_per_seq, q_pos_start;
+    std::vector<int> prior_seq_len;
+    prior_seq_len.reserve(seqs.size());
     for (const auto & s : seqs) {
+        prior_seq_len.push_back(kv.pool.slots[s.slot].seq_len);
         const int nq = (int) s.tokens.size();
         const int nkv = s.pos_start + nq;
         n_q_per_seq.push_back(nq);
@@ -382,7 +459,24 @@ BatchForwardResult ModelRunner::forward_continuous_batch(const std::vector<Batch
         q_pos_start.push_back(s.pos_start);
         n_tokens += nq;
         n_kv_total += nkv;
-        kv.pool.seq_commit(s.slot, nkv);
+    }
+    for (size_t si = 0; si < seqs.size(); si++) {
+        if (!kv.pool.seq_commit(seqs[si].slot, n_kv_per_seq[si])) {
+            for (size_t rj = 0; rj < si; rj++) {
+                kv.pool.rollback_slot(seqs[rj].slot, prior_seq_len[rj]);
+            }
+            MYLLAMA_ABORT("forward_continuous_batch: KV allocation failed (slot=%d seq_len=%d)",
+                          seqs[si].slot, n_kv_per_seq[si]);
+        }
+    }
+    for (size_t si = 0; si < seqs.size(); si++) {
+        if (!kv.pool.ensure_private(seqs[si].slot, seqs[si].pos_start, n_q_per_seq[si])) {
+            for (size_t rj = 0; rj < seqs.size(); rj++) {
+                kv.pool.rollback_slot(seqs[rj].slot, prior_seq_len[rj]);
+            }
+            MYLLAMA_ABORT("forward_continuous_batch: KV COW allocation failed (slot=%d)",
+                          seqs[si].slot);
+        }
     }
 
     std::vector<int32_t> tokens((size_t) n_tokens);
@@ -394,26 +488,35 @@ BatchForwardResult ModelRunner::forward_continuous_batch(const std::vector<Batch
 
     int t_off = 0;
     int kv_off = 0;
-  for (size_t si = 0; si < seqs.size(); si++) {
-      const auto & s = seqs[si];
-      const int nq = (int) s.tokens.size();
-      for (int i = 0; i < nq; i++) {
-          tokens[(size_t) t_off + i]     = s.tokens[i];
-          positions[(size_t) t_off + i]  = s.pos_start + i;
-      }
-      kv.pool.fill_write_row_indices(s.slot, s.pos_start, nq, kv_write.data() + t_off);
-      kv.pool.fill_gather_row_indices(s.slot, n_kv_per_seq[si], kv_gather_i64.data() + kv_off);
-      for (int j = 0; j < n_kv_per_seq[si]; j++) {
-          kv_gather[(size_t) kv_off + j] = (int32_t) kv_gather_i64[(size_t) kv_off + j];
-      }
-      logits_cols[si] = (int32_t) (t_off + nq - 1);
-      t_off += nq;
-      kv_off += n_kv_per_seq[si];
-  }
+    for (size_t si = 0; si < seqs.size(); si++) {
+        const auto & s = seqs[si];
+        const int nq = (int) s.tokens.size();
+        for (int i = 0; i < nq; i++) {
+            tokens[(size_t) t_off + i]     = s.tokens[i];
+            positions[(size_t) t_off + i]  = s.pos_start + i;
+        }
+        kv.pool.fill_write_row_indices(s.slot, s.pos_start, nq, kv_write.data() + t_off);
+        kv.pool.fill_gather_row_indices(s.slot, n_kv_per_seq[si], kv_gather_i64.data() + kv_off);
+        for (int j = 0; j < n_kv_per_seq[si]; j++) {
+            kv_gather[(size_t) kv_off + j] = (int32_t) kv_gather_i64[(size_t) kv_off + j];
+        }
+        logits_cols[si] = (int32_t) (t_off + nq - 1);
+        t_off += nq;
+        kv_off += n_kv_per_seq[si];
+    }
 
-    std::vector<float> mask_global, mask_sliding;
-    build_attn_masks_continuous_batch(n_q_per_seq, n_kv_per_seq, q_pos_start, hp.sliding_window,
-                                      mask_global, mask_sliding);
+    std::vector<AttnSegment> segs(seqs.size());
+    std::vector<std::vector<float>> mask_global_host(seqs.size());
+    std::vector<std::vector<float>> mask_sliding_host(seqs.size());
+    t_off = 0;
+    kv_off = 0;
+    for (size_t si = 0; si < seqs.size(); si++) {
+        segs[si] = {t_off, n_q_per_seq[si], kv_off, n_kv_per_seq[si], q_pos_start[si]};
+        build_attn_masks_kv(n_q_per_seq[si], n_kv_per_seq[si], q_pos_start[si], hp.sliding_window,
+                            mask_global_host[si], mask_sliding_host[si]);
+        t_off += n_q_per_seq[si];
+        kv_off += n_kv_per_seq[si];
+    }
 
     std::vector<float> embd((size_t) hp.n_embd * n_tokens);
     model->embed_tokens(tokens.data(), n_tokens, embd.data());
@@ -426,10 +529,6 @@ BatchForwardResult ModelRunner::forward_continuous_batch(const std::vector<Batch
     ggml_set_input(inp_embd);
     ggml_tensor * inp_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_tokens);
     ggml_set_input(inp_pos);
-    ggml_tensor * in_mask_sliding = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_kv_total, n_tokens);
-    ggml_set_input(in_mask_sliding);
-    ggml_tensor * in_mask_global  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_kv_total, n_tokens);
-    ggml_set_input(in_mask_global);
     ggml_tensor * inp_kv_write  = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_tokens);
     ggml_set_input(inp_kv_write);
     ggml_tensor * inp_kv_gather = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_kv_total);
@@ -437,19 +536,36 @@ BatchForwardResult ModelRunner::forward_continuous_batch(const std::vector<Batch
     ggml_tensor * inp_logits_cols = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int) seqs.size());
     ggml_set_input(inp_logits_cols);
 
-    ggml_tensor * logits = model->build_forward_graph(ctx, gf, inp_embd, inp_pos, in_mask_sliding,
-                                                      in_mask_global, &kv, n_kv_total, inp_kv_write,
-                                                      inp_kv_gather, inp_logits_cols);
+    std::vector<ggml_tensor *> seg_masks_sliding(seqs.size());
+    std::vector<ggml_tensor *> seg_masks_global(seqs.size());
+    for (size_t si = 0; si < seqs.size(); si++) {
+        seg_masks_sliding[si] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_kv_per_seq[si], n_q_per_seq[si]);
+        ggml_set_input(seg_masks_sliding[si]);
+        seg_masks_global[si] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_kv_per_seq[si], n_q_per_seq[si]);
+        ggml_set_input(seg_masks_global[si]);
+    }
+
+    // Segmented path ignores the legacy single-mask arguments (pass nullptr).
+    ggml_tensor * logits = model->build_forward_graph(ctx, gf, inp_embd, inp_pos,
+                                                      /*mask_sliding=*/nullptr,
+                                                      /*mask_global=*/nullptr,
+                                                      &kv, n_kv_total, inp_kv_write,
+                                                      inp_kv_gather, inp_logits_cols,
+                                                      &segs, &seg_masks_sliding, &seg_masks_global);
 
     if (!ggml_gallocr_alloc_graph(galloc, gf)) MYLLAMA_ABORT("continuous batch alloc failed");
 
     ggml_backend_tensor_set(inp_embd, embd.data(), 0, embd.size() * sizeof(float));
     ggml_backend_tensor_set(inp_pos, positions.data(), 0, positions.size() * sizeof(int32_t));
-    ggml_backend_tensor_set(in_mask_sliding, mask_sliding.data(), 0, mask_sliding.size() * sizeof(float));
-    ggml_backend_tensor_set(in_mask_global, mask_global.data(), 0, mask_global.size() * sizeof(float));
     ggml_backend_tensor_set(inp_kv_write, kv_write.data(), 0, kv_write.size() * sizeof(int64_t));
     ggml_backend_tensor_set(inp_kv_gather, kv_gather.data(), 0, kv_gather.size() * sizeof(int32_t));
     ggml_backend_tensor_set(inp_logits_cols, logits_cols.data(), 0, logits_cols.size() * sizeof(int32_t));
+    for (size_t si = 0; si < seqs.size(); si++) {
+        ggml_backend_tensor_set(seg_masks_sliding[si], mask_sliding_host[si].data(), 0,
+                                mask_sliding_host[si].size() * sizeof(float));
+        ggml_backend_tensor_set(seg_masks_global[si], mask_global_host[si].data(), 0,
+                                mask_global_host[si].size() * sizeof(float));
+    }
 
     if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
         MYLLAMA_ABORT("continuous batch compute failed");
@@ -471,6 +587,14 @@ BatchForwardResult ModelRunner::forward_continuous_batch(const std::vector<Batch
 
     ggml_free(ctx);
     return out;
+}
+
+std::vector<float> ModelRunner::forward_slot_chunk(int slot, const std::vector<int32_t> & tokens,
+                                                   int pos_start) {
+    if (tokens.empty()) MYLLAMA_ABORT("forward_slot_chunk: empty");
+    BatchForwardResult r = forward_continuous_batch({{slot, tokens, pos_start}});
+    if (r.logits.empty()) MYLLAMA_ABORT("forward_slot_chunk: no logits");
+    return r.logits[0];
 }
 
 std::string ModelRunner::generate_greedy(const Vocab & vocab, const std::string & prompt,

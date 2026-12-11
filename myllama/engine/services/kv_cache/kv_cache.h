@@ -10,7 +10,8 @@ struct KvCache {
     int slot   = -1;
     int n_past = 0;
 
-    void init(ggml_backend_t backend, int n_layer, int n_ctx, int n_embd_kv, int max_slots = 8);
+    void init(ggml_backend_t backend, int n_layer, int n_ctx, int n_embd_kv, int max_slots = 8,
+              PagedKvPoolConfig pool_cfg = {});
     void clear();
     void free();
     ~KvCache() { free(); }

@@ -1,0 +1,154 @@
+loading weights from models/gemma-3-1b-it-Q4_K_M.gguf ...
+model: Gemma-3-1B-It | layers=26 embd=1152 heads=4/1 head_dim=256 vocab=262144
+model: tied LM head (no output.weight; using token_embd.weight)
+model: weights loaded (340 tensors)
+vocab: 262144 tokens (longest-prefix tokenizer), bos=2 add_bos=1
+runner: CPU backend, threads=8 | paged KV slots=16 block=16 layers=26 ctx=8192 chunk=1024
+
+========== DHARA METADATA AUTOFILL BENCH ==========
+Prompt source: Dhara-Toolkit/backend/app/services/llm_prompts.py
+  pdf_single_page_validation_user_prompt + TASK_A/B + TABLE_SCHEMA_EXAMPLE
+  Eight fields: domain subject entity table_type geography time_period frequency unit
+  Fixture: tools/dhara_prompt_fixture.txt (no secrets)
+
+Fixture characters: 15741
+Mode A tokenized length (approx): 4539  | runner n_ctx=8192 chunk=1024 threads=8
+Running correctness checks...
+chunked vs unchunked logits: max |diff| = 6.835713e-01  (tokens=48 chunk=20)
+shared-prefix physical blocks in common: 4 / 4
+shared-prefix batch vs independent: max |logit diff| = 0.000000e+00
+Running Mode A (unchunked)...
+
+--- ModeA structured (one request) ---
+  prompt tokens      : 4539
+  prefix computed    : 4539 tokens
+  prefix reused      : 0 tokens (across sequences)
+  prefill time       :  37852.8 ms
+  suffix prefill     :      0.0 ms
+  decode time        :   1606.8 ms
+  total time         :  39459.7 ms
+  output tokens      : 32
+  aggregate tok/s    :    19.9 (output/decode)
+  seq 0 out=32 tok/s=19.9
+  peak RSS           : 1645708 KB
+  KV memory          : 232.4 MB
+  batch size         : 1
+Running Mode A (chunked)...
+
+--- ModeA structured (chunked prefill) ---
+  prompt tokens      : 4539
+  prefix computed    : 4539 tokens
+  prefix reused      : 0 tokens (across sequences)
+  prefill time       :  29647.0 ms
+  suffix prefill     :      0.0 ms
+  decode time        :   1601.5 ms
+  total time         :  31248.5 ms
+  output tokens      : 32
+  aggregate tok/s    :    20.0 (output/decode)
+  seq 0 out=32 tok/s=20.0
+  peak RSS           : 1678892 KB
+  KV memory          : 232.4 MB
+  batch size         : 1
+Running Mode B sequential...
+  sequential field 1/8 (domain)...
+  sequential field 2/8 (subject)...
+  sequential field 3/8 (entity)...
+  sequential field 4/8 (table_type)...
+  sequential field 5/8 (geography)...
+  sequential field 6/8 (time_period)...
+  sequential field 7/8 (frequency)...
+  sequential field 8/8 (unit)...
+
+--- ModeB sequential (re-prefill each field) ---
+  prompt tokens      : 4531
+  prefix computed    : 36260 tokens
+  prefix reused      : 0 tokens (across sequences)
+  prefill time       : 235943.9 ms
+  suffix prefill     :      0.0 ms
+  decode time        :  13095.4 ms
+  total time         : 264375.1 ms
+  output tokens      : 256
+  aggregate tok/s    :    19.5 (output/decode)
+  seq 0 out=32 tok/s=19.4
+  seq 1 out=32 tok/s=18.3
+  seq 2 out=32 tok/s=19.7
+  seq 3 out=32 tok/s=20.2
+  seq 4 out=32 tok/s=20.3
+  seq 5 out=32 tok/s=19.5
+  seq 6 out=32 tok/s=19.7
+  seq 7 out=32 tok/s=19.3
+  peak RSS           : 1678892 KB
+  KV memory          : 232.4 MB
+  batch size         : 1
+Running Mode B fused duplicate prefix...
+
+--- ModeB fused multi-slot (duplicate prefix prefill) ---
+  prompt tokens      : 4531
+  prefix computed    : 36260 tokens
+  prefix reused      : 0 tokens (across sequences)
+  prefill time       : 302448.2 ms
+  suffix prefill     :      0.0 ms
+  decode time        :   9450.6 ms
+  total time         : 327197.4 ms
+  output tokens      : 256
+  aggregate tok/s    :    27.1 (output/decode)
+  seq 0 out=32 tok/s=3.4
+  seq 1 out=32 tok/s=3.4
+  seq 2 out=32 tok/s=3.4
+  seq 3 out=32 tok/s=3.4
+  seq 4 out=32 tok/s=3.4
+  seq 5 out=32 tok/s=3.4
+  seq 6 out=32 tok/s=3.4
+  seq 7 out=32 tok/s=3.4
+  peak RSS           : 6858208 KB
+  KV memory          : 232.4 MB
+  batch size         : 8
+Running Mode B shared-prefix...
+
+--- ModeB shared-prefix + segmented attn + batch decode ---
+  prompt tokens      : 4463
+  prefix computed    : 4463 tokens
+  prefix reused      : 31241 tokens (across sequences)
+  prefill time       :  35770.3 ms
+  suffix prefill     :   4987.1 ms
+  decode time        :   8882.6 ms
+  total time         :  51726.6 ms
+  output tokens      : 256
+  aggregate tok/s    :    28.8 (output/decode)
+  seq 0 out=32 tok/s=3.6
+  seq 1 out=32 tok/s=3.6
+  seq 2 out=32 tok/s=3.6
+  seq 3 out=32 tok/s=3.6
+  seq 4 out=32 tok/s=3.6
+  seq 5 out=32 tok/s=3.6
+  seq 6 out=32 tok/s=3.6
+  seq 7 out=32 tok/s=3.6
+  peak RSS           : 6859664 KB
+  KV memory          : 232.4 MB
+  batch size         : 8
+Running Mode B chunked+shared...
+
+--- ModeB chunked prefill + shared-prefix + batch decode ---
+  prompt tokens      : 4463
+  prefix computed    : 4463 tokens
+  prefix reused      : 31241 tokens (across sequences)
+  prefill time       :  28551.3 ms
+  suffix prefill     :   4948.1 ms
+  decode time        :   8866.6 ms
+  total time         :  44468.9 ms
+  output tokens      : 256
+  aggregate tok/s    :    28.9 (output/decode)
+  seq 0 out=32 tok/s=3.6
+  seq 1 out=32 tok/s=3.6
+  seq 2 out=32 tok/s=3.6
+  seq 3 out=32 tok/s=3.6
+  seq 4 out=32 tok/s=3.6
+  seq 5 out=32 tok/s=3.6
+  seq 6 out=32 tok/s=3.6
+  seq 7 out=32 tok/s=3.6
+  peak RSS           : 6860688 KB
+  KV memory          : 232.4 MB
+  batch size         : 8
+
+========== END DHARA BENCH ==========
+

@@ -162,7 +162,10 @@ ggml_tensor * gemma3_model::build_decoder_layer_graph(ggml_context * ctx, ggml_c
                                                       DecoderLayerDebug * dbg,
                                                       KvCache * kv, int n_kv,
                                                       ggml_tensor * kv_write_idxs,
-                                                      ggml_tensor * kv_gather_idxs) const {
+                                                      ggml_tensor * kv_gather_idxs,
+                                                      const std::vector<AttnSegment> * segs,
+                                                      const std::vector<ggml_tensor *> * seg_masks_sliding,
+                                                      const std::vector<ggml_tensor *> * seg_masks_global) const {
     const auto & hp = hparams;
     const int hd = hp.head_dim;
     const int n_head = hp.n_head;
@@ -197,7 +200,14 @@ ggml_tensor * gemma3_model::build_decoder_layer_graph(ggml_context * ctx, ggml_c
 
     ggml_tensor * mask = is_gemma3_global_layer(layer_index) ? mask_global : mask_sliding;
     ggml_tensor * attn_probs = nullptr;
-    if (kv && kv_write_idxs && kv_gather_idxs) {
+    if (kv && kv_write_idxs && kv_gather_idxs && segs && !segs->empty() &&
+        seg_masks_sliding && seg_masks_global) {
+        const auto & masks = is_gemma3_global_layer(layer_index) ? *seg_masks_global
+                                                                  : *seg_masks_sliding;
+        cur = build_attention_segmented(ctx, gf, Q, K, V, kv->k_layer(layer_index),
+                                        kv->v_layer(layer_index), kv_write_idxs, kv_gather_idxs,
+                                        *segs, masks, hd, n_head, n_head_kv, kq_scale);
+    } else if (kv && kv_write_idxs && kv_gather_idxs) {
         cur = build_attention_paged(ctx, gf, Q, K, V, kv->k_layer(layer_index), kv->v_layer(layer_index),
                                     kv_write_idxs, kv_gather_idxs, mask, n_kv, hd, n_head, n_head_kv, kq_scale,
                                     dbg ? &attn_probs : nullptr);
@@ -230,14 +240,18 @@ ggml_tensor * gemma3_model::build_forward_graph(ggml_context * ctx, ggml_cgraph 
                                                 KvCache * kv, int n_kv,
                                                 ggml_tensor * kv_write_idxs,
                                                 ggml_tensor * kv_gather_idxs,
-                                                ggml_tensor * logits_col_idxs) const {
+                                                ggml_tensor * logits_col_idxs,
+                                                const std::vector<AttnSegment> * segs,
+                                                const std::vector<ggml_tensor *> * seg_masks_sliding,
+                                                const std::vector<ggml_tensor *> * seg_masks_global) const {
     const auto & hp = hparams;
 
     ggml_tensor * inpL = ggml_scale(ctx, embd_in, sqrtf((float) hp.n_embd));
 
     for (int il = 0; il < hp.n_layer; il++) {
         inpL = build_decoder_layer_graph(ctx, gf, inpL, pos, mask_sliding, mask_global, il, nullptr,
-                                         kv, n_kv, kv_write_idxs, kv_gather_idxs);
+                                         kv, n_kv, kv_write_idxs, kv_gather_idxs,
+                                         segs, seg_masks_sliding, seg_masks_global);
     }
 
     if (logits_col_idxs) {
@@ -253,4 +267,4 @@ ggml_tensor * gemma3_model::build_forward_graph(ggml_context * ctx, ggml_cgraph 
     return lm_head_logits(ctx, gf, inpL, output_norm, output, hp.rms_eps);
 }
 
-} // namespace myllamaa
+} // namespace myllama

@@ -30,7 +30,8 @@ int BatchInference::max_slots() const { return runner.kv.pool.max_slots; }
 
 int BatchInference::choose_concurrency(int n_requests, int max_concurrency) const {
     if (n_requests <= 0) return 0;
-    const int cap = max_slots();
+    // ModelRunner keeps one slot for single-stream append_tokens / PrefixClassifier.
+    const int cap = std::max(1, max_slots() - 1);
     if (max_concurrency > 0) {
         return std::min({n_requests, max_concurrency, cap});
     }
@@ -66,6 +67,9 @@ std::vector<InferenceResponse> BatchInference::run_parallel_waves(
     std::vector<InferenceResponse> out(requests.size());
     const int prefix_len = (int) prefix_tokens.size();
 
+    // Prefill the shared prefix once into physical blocks; every wave attaches to it.
+    const int prefix_id = runner.prefill_shared_prefix(prefix_tokens);
+
     for (size_t base = 0; base < requests.size(); base += (size_t) conc) {
         const size_t wave = std::min((size_t) conc, requests.size() - base);
 
@@ -74,18 +78,12 @@ std::vector<InferenceResponse> BatchInference::run_parallel_waves(
         std::vector<std::vector<int32_t>> suffix_tok(wave);
 
         for (size_t i = 0; i < wave; i++) {
-            slots[i] = runner.kv.pool.alloc_slot();
+            slots[i] = runner.open_sequence(prefix_id);
             suffix_tok[i] = vocab.tokenize(requests[base + i].suffix, false);
             if (prefix_len + (int) suffix_tok[i].size() > runner.cp.n_ctx) {
                 MYLLAMA_ABORT("request %zu exceeds n_ctx", base + i);
             }
         }
-
-        seqs.clear();
-        for (size_t i = 0; i < wave; i++) {
-            seqs.push_back({slots[i], prefix_tokens, 0});
-        }
-        runner.forward_continuous_batch(seqs);
 
         seqs.clear();
         for (size_t i = 0; i < wave; i++) {
@@ -95,9 +93,11 @@ std::vector<InferenceResponse> BatchInference::run_parallel_waves(
 
         for (size_t i = 0; i < wave; i++) {
             out[base + i].label_probs = label_probs(batch.logits[i]);
-            runner.kv.pool.free_slot(slots[i]);
+            runner.close_sequence(slots[i]);
         }
     }
+
+    runner.release_prefix(prefix_id);
     return out;
 }
 
