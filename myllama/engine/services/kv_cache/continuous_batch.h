@@ -15,6 +15,7 @@ struct BatchSequence {
 };
 
 struct BatchForwardResult {
+    bool ok = true;
     std::vector<std::vector<float>> logits;
 };
 

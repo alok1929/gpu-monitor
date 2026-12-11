@@ -97,9 +97,15 @@ struct PagedKvPool {
     bool ensure_private(int slot, int pos_start, int n_tokens);
 
     int  capture_prefix(int slot);
+    // Capture first token_len tokens from an occupied slot (token_len <= seq_len).
+    // Prefer block-aligned token_len so the last published block is fully valid.
+    int  capture_prefix_range(int slot, int token_len);
+    // New PrefixEntry sharing the first token_len tokens of an existing prefix.
+    int  clone_prefix_truncated(int prefix_id, int token_len);
     void attach_prefix(int slot, int prefix_id);
     void release_prefix(int prefix_id);
     int  prefix_token_len(int prefix_id) const;
+    bool prefix_live(int prefix_id) const;
 
     AllocStatus try_alloc_block(int & out_block);
     bool grow_pool(int additional_blocks);
@@ -108,6 +114,8 @@ struct PagedKvPool {
     size_t block_bytes() const;
     PoolStats stats() const;
     static int blocks_for_seq_len(int seq_len);
+    // Whether extra physical blocks can be obtained (free list + growth within budget).
+    bool has_block_budget(int extra_blocks) const;
 
     struct Utilization {
         int slots_in_use = 0;

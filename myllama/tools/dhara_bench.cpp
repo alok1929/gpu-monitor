@@ -1,7 +1,11 @@
 #include "tools/dhara_bench.h"
 #include "engine/services/batch_decode/batch_decode.h"
 #include "engine/services/kv_cache/continuous_batch.h"
+#include "engine/services/prefix_cache/reusable_prefix_cache.h"
+#include "engine/services/scheduler/continuous_scheduler.h"
 #include "common.h"
+
+#include <thread>
 
 #include <algorithm>
 #include <chrono>
@@ -94,6 +98,16 @@ struct RunMetrics {
     int batch_size = 0;
     std::vector<int> per_seq_out;
     std::vector<double> per_seq_tok_s;
+    int scheduler_iterations = 0;
+    int max_decode_batch = 0;
+    double avg_decode_batch = 0;
+    int model_forwards = 0;
+    double admission_latency_avg_ms = 0;
+    int initial_kv_blocks = 0;
+    int peak_kv_blocks = 0;
+    int kv_growth_ops = 0;
+    int kv_alloc_failures = 0;
+    int completed = 0;
 };
 
 void print_metrics(const RunMetrics & m) {
@@ -117,6 +131,153 @@ void print_metrics(const RunMetrics & m) {
     printf("  peak RSS           : %ld KB\n", m.peak_rss_kb);
     printf("  KV memory          : %.1f MB\n", m.kv_mem / (1024.0 * 1024.0));
     printf("  batch size         : %d\n", m.batch_size);
+    if (m.scheduler_iterations > 0) {
+        printf("  scheduler iters    : %d\n", m.scheduler_iterations);
+        printf("  max decode batch   : %d\n", m.max_decode_batch);
+        printf("  avg decode batch   : %.2f\n", m.avg_decode_batch);
+        printf("  model forwards     : %d\n", m.model_forwards);
+        printf("  admit latency avg  : %.1f ms\n", m.admission_latency_avg_ms);
+    }
+    if (m.initial_kv_blocks > 0) {
+        printf("  KV initial blocks  : %d  peak=%d  growth_ops=%d  alloc_fail=%d\n",
+               m.initial_kv_blocks, m.peak_kv_blocks, m.kv_growth_ops, m.kv_alloc_failures);
+    }
+}
+
+static const char * field_for_index(int i) {
+    return k_fields[i % 8];
+}
+
+static void reinit_runner(ModelRunner & runner, const gemma3_model & model, ContextParams cp) {
+    runner.free();
+    runner.init(model, cp);
+}
+
+static void fill_kv_metrics(RunMetrics & m, const PagedKvPool & pool) {
+    const PoolStats ps = pool.stats();
+    m.kv_mem = ps.bytes_committed;
+    m.initial_kv_blocks = ps.initial_capacity_blocks;
+    m.peak_kv_blocks = ps.peak_allocated_blocks;
+    m.kv_growth_ops = ps.growth_operations;
+    m.kv_alloc_failures = ps.allocation_failures;
+}
+
+static std::vector<int32_t> mode_b_suffix_tokens(const Vocab & vocab, int seq_index) {
+    const std::string suf = mode_b_suffix(field_for_index(seq_index)) +
+                            "<end_of_turn>\n<start_of_turn>model\n";
+    return vocab.tokenize(suf, false);
+}
+
+RunMetrics run_mode_b_continuous(ModelRunner & runner, const Vocab & vocab,
+                                 const std::string & shared, int max_new, int n_fields,
+                                 int stagger_ms, bool chunked, const char * name) {
+    RunMetrics m;
+    m.name = name;
+    m.batch_size = n_fields;
+    const int saved_chunk = runner.cp.prefill_chunk_size;
+    if (!chunked) runner.cp.prefill_chunk_size = 0;
+    else if (runner.cp.prefill_chunk_size <= 0) runner.cp.prefill_chunk_size = 1024;
+
+    const std::string prefix_text = std::string("<start_of_turn>user\n") + shared;
+    std::vector<int32_t> prefix_toks = vocab.tokenize(prefix_text, true);
+    m.prompt_tokens = (int) prefix_toks.size();
+    m.prefix_computed = (int) prefix_toks.size();
+    m.prefix_reused = (int) prefix_toks.size() * (n_fields - 1);
+
+    const auto t_all = clock::now();
+    const auto tp = clock::now();
+    const int prefix_id = runner.prefill_shared_prefix(prefix_toks);
+    m.prefill_ms = ms_since(tp);
+
+    SchedulerLimits lim;
+    lim.max_active = std::min(n_fields, runner.cp.max_slots);
+    lim.prefill_chunk = runner.cp.prefill_chunk_size > 0 ? runner.cp.prefill_chunk_size : 1024;
+
+    ContinuousScheduler sched(lim);
+    sched.attach_shared_prefix(prefix_id);
+    sched.reset_stats();
+
+    for (int i = 0; i < n_fields; i++) {
+        if (stagger_ms > 0 && i > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(stagger_ms));
+        }
+        ScheduledRequest req;
+        req.prompt_tokens = mode_b_suffix_tokens(vocab, i);
+        req.max_new_tokens = max_new;
+        sched.submit(std::move(req), i, stagger_ms);
+    }
+
+    const RunUntilIdleResult idle = sched.run_until_idle(runner, vocab);
+    m.total_ms = ms_since(t_all);
+
+    const SchedulerStats st = idle.stats;
+    m.suffix_ms = st.suffix_prefill_ms;
+    m.decode_ms = st.decode_ms;
+    m.scheduler_iterations = idle.stats.iterations;
+    m.max_decode_batch = st.max_decode_batch;
+    m.model_forwards = st.forward_calls;
+    if (st.decode_active_steps > 0) {
+        m.avg_decode_batch = st.decode_active_sum / (double) st.decode_active_steps;
+    }
+    if (st.admission_latency_count > 0) {
+        m.admission_latency_avg_ms = st.admission_latency_sum_ms / (double) st.admission_latency_count;
+    }
+    m.completed = st.completed_count;
+    m.output_tokens = 0;
+    for (const auto & kv : sched.requests()) {
+        const ScheduledRequest & r = kv.second;
+        if (r.state != SequenceState::Completed) continue;
+        m.per_seq_out.push_back((int) r.out.size());
+        m.output_tokens += (int) r.out.size();
+        m.per_seq_tok_s.push_back(m.decode_ms > 0 ? r.out.size() * 1000.0 / m.decode_ms : 0);
+    }
+
+    m.peak_rss_kb = rss_kb();
+    fill_kv_metrics(m, runner.kv.pool);
+    runner.cp.prefill_chunk_size = saved_chunk;
+    return m;
+}
+
+RunMetrics run_mode_b_shared(ModelRunner & runner, const Vocab & vocab,
+                             const std::string & shared, int max_new, int n_fields,
+                             bool chunked, const char * name);
+
+static void compare_pipelines(ModelRunner & runner, const Vocab & vocab, const gemma3_model & model,
+                              const std::string & shared, const DharaBenchOptions & opt, int n_seq) {
+    printf("\n========== PIPELINE COMPARE (%d sequences, stagger=%d ms) ==========\n",
+           n_seq, opt.stagger_ms);
+    if (n_seq > runner.cp.max_slots) {
+        printf("  skip: n_seq %d > max_slots %d\n", n_seq, runner.cp.max_slots);
+        return;
+    }
+
+    ContextParams base = runner.cp;
+    const int max_new = opt.max_new;
+    const char * chunked_name = "chunked+shared";
+
+    ContextParams legacy_cp = base;
+    legacy_cp.kv_initial_blocks = 0;
+    reinit_runner(runner, model, legacy_cp);
+    RunMetrics fixed = run_mode_b_shared(runner, vocab, shared, max_new, n_seq, true, chunked_name);
+    fixed.name = "1) fixed batch (legacy KV reserve)";
+    print_metrics(fixed);
+
+    ContextParams dyn_cp = base;
+    dyn_cp.kv_initial_blocks = opt.kv_initial_dynamic;
+    dyn_cp.kv_grow_blocks = opt.kv_grow_dynamic;
+    reinit_runner(runner, model, dyn_cp);
+    RunMetrics dynamic = run_mode_b_shared(runner, vocab, shared, max_new, n_seq, true, chunked_name);
+    dynamic.name = "2) dynamic KV only (same fixed batch decode)";
+    fill_kv_metrics(dynamic, runner.kv.pool);
+    print_metrics(dynamic);
+
+    reinit_runner(runner, model, dyn_cp);
+    RunMetrics cont = run_mode_b_continuous(runner, vocab, shared, max_new, n_seq, opt.stagger_ms,
+                                            true, "3) dynamic KV + simple batch manager");
+    print_metrics(cont);
+    print_pool_stats(runner.kv.pool);
+
+    reinit_runner(runner, model, base);
 }
 
 // Mode B sequential: recompute full prompt per field.
@@ -407,9 +568,70 @@ void check_shared_prefix_logits(ModelRunner & runner, const Vocab & vocab,
     runner.release_prefix(prefix_id);
 }
 
+// Baseline A (cache off) vs B (cache on) for independently submitted full prompts
+// that share a long exact token prefix (synthetic DHARA Mode-B style).
+static void compare_prefix_cache(ModelRunner & runner, const Vocab & vocab,
+                                 const gemma3_model & model, const std::string & shared,
+                                 int max_new, int n_seq) {
+    printf("\n========== PREFIX CACHE A/B (n_seq=%d) ==========\n", n_seq);
+    const std::string stem = std::string("<start_of_turn>user\n") + shared;
+    std::vector<std::vector<int32_t>> prompts;
+    prompts.reserve(n_seq);
+    for (int i = 0; i < n_seq; i++) {
+        const std::string full = stem + mode_b_suffix(field_for_index(i)) +
+                                 "<end_of_turn>\n<start_of_turn>model\n";
+        prompts.push_back(vocab.tokenize(full, true));
+    }
+
+    auto run_once = [&](bool cache_on, const char * name) {
+        ContextParams cp = runner.cp;
+        cp.prefix_cache = cache_on;
+        reinit_runner(runner, model, cp);
+
+        ReusablePrefixCache cache(32);
+        PrefixCacheProfile prof;
+        prof.model_path = "gemma-3-1b-it";
+        prof.vocab_fingerprint = std::to_string(vocab.id_to_token.size());
+        prof.n_ctx = cp.n_ctx;
+        cache.set_profile(prof);
+        cache.set_enabled(cache_on);
+
+        SchedulerLimits lim;
+        lim.max_active = std::min(n_seq, runner.cp.max_slots);
+        lim.prefill_chunk = runner.cp.prefill_chunk_size > 0 ? runner.cp.prefill_chunk_size : 1024;
+        ContinuousScheduler sched(lim);
+        if (cache_on) sched.set_prefix_cache(&cache);
+
+        const auto t0 = clock::now();
+        for (int i = 0; i < n_seq; i++) {
+            ScheduledRequest req;
+            req.prompt_tokens = prompts[i];
+            req.max_new_tokens = max_new;
+            sched.submit(std::move(req));
+        }
+        const RunUntilIdleResult idle = sched.run_until_idle(runner, vocab);
+        const double wall = ms_since(t0);
+        const SchedulerStats st = idle.stats;
+        const PrefixCacheMetrics cm = cache.metrics();
+        printf("%s: wall=%.1f ms prefill_suffix=%.1f decode=%.1f forwards=%d "
+               "cache_hits=%d misses=%d tokens_avoided=%d publishes=%d\n",
+               name, wall, st.suffix_prefill_ms, st.decode_ms, st.forward_calls,
+               cache_on ? st.prefix_cache_hits : 0,
+               cache_on ? st.prefix_cache_misses : n_seq,
+               cache_on ? st.prefix_cache_tokens_avoided : 0,
+               cm.publishes);
+        (void) cm;
+    };
+
+    run_once(false, "A cache-OFF");
+    run_once(true,  "B cache-ON ");
+    printf("=================================================\n");
+}
+
 } // namespace
 
-int run_dhara_bench(ModelRunner & runner, const Vocab & vocab) {
+int run_dhara_bench(ModelRunner & runner, const Vocab & vocab, const gemma3_model & model,
+                    DharaBenchOptions options) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     printf("\n========== DHARA METADATA AUTOFILL BENCH ==========\n");
     printf("Prompt source: Dhara-Toolkit/backend/app/services/llm_prompts.py\n");
@@ -434,23 +656,48 @@ int run_dhara_bench(ModelRunner & runner, const Vocab & vocab) {
     check_chunked_equiv(runner, vocab, shared);
     check_shared_prefix_logits(runner, vocab, shared);
 
-    const int max_new = 32;
+    const int max_new = options.max_new > 0 ? options.max_new : 32;
     const int n_fields = 8;
 
-    printf("Running Mode A (unchunked)...\n");
-    print_metrics(run_mode_a(runner, vocab, shared, max_new, false));
-    printf("Running Mode A (chunked)...\n");
-    print_metrics(run_mode_a(runner, vocab, shared, max_new, true));
-    printf("Running Mode B sequential...\n");
-    print_metrics(run_mode_b_sequential(runner, vocab, shared, max_new, n_fields));
-    printf("Running Mode B fused duplicate prefix...\n");
-    print_metrics(run_mode_b_fused_dup(runner, vocab, shared, max_new, n_fields));
-    printf("Running Mode B shared-prefix...\n");
-    print_metrics(run_mode_b_shared(runner, vocab, shared, max_new, n_fields, false,
-                                    "ModeB shared-prefix + segmented attn + batch decode"));
-    printf("Running Mode B chunked+shared...\n");
-    print_metrics(run_mode_b_shared(runner, vocab, shared, max_new, n_fields, true,
-                                    "ModeB chunked prefill + shared-prefix + batch decode"));
+    if (!options.pipeline_only) {
+        printf("Running Mode A (unchunked)...\n");
+        if (probe_toks + 128 <= runner.cp.n_ctx) {
+            print_metrics(run_mode_a(runner, vocab, shared, max_new, false));
+            printf("Running Mode A (chunked)...\n");
+            print_metrics(run_mode_a(runner, vocab, shared, max_new, true));
+        } else {
+            printf("  skip Mode A (prompt longer than n_ctx %d)\n", runner.cp.n_ctx);
+        }
+        printf("Running Mode B sequential...\n");
+        print_metrics(run_mode_b_sequential(runner, vocab, shared, max_new, n_fields));
+        printf("Running Mode B fused duplicate prefix...\n");
+        print_metrics(run_mode_b_fused_dup(runner, vocab, shared, max_new, n_fields));
+        printf("Running Mode B shared-prefix...\n");
+        print_metrics(run_mode_b_shared(runner, vocab, shared, max_new, n_fields, false,
+                                        "ModeB shared-prefix + segmented attn + batch decode"));
+        printf("Running Mode B chunked+shared...\n");
+        print_metrics(run_mode_b_shared(runner, vocab, shared, max_new, n_fields, true,
+                                        "ModeB chunked prefill + shared-prefix + batch decode"));
+    }
+
+    if (options.seq_sweep) {
+        static const int k_counts[] = {1, 2, 4, 8, 16, 32, 41};
+        for (int n : k_counts) {
+            compare_pipelines(runner, vocab, model, shared, options, n);
+        }
+    } else {
+        const int n_pipe = options.n_seq > 0 ? options.n_seq : n_fields;
+        compare_pipelines(runner, vocab, model, shared, options, n_pipe);
+    }
+
+    if (options.prefix_cache_compare || runner.cp.prefix_cache) {
+        const int n_pc = options.n_seq > 0 ? options.n_seq : 4;
+        compare_prefix_cache(runner, vocab, model, shared, max_new, n_pc);
+    }
+
+    if (runner.cp.profile_layers) {
+        runner.print_profile();
+    }
 
     printf("\n========== END DHARA BENCH ==========\n\n");
     return 0;

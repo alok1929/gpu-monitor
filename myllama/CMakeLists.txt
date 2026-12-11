@@ -31,8 +31,12 @@ set(MYLLAMA_SOURCES
     engine/services/batch_decode/batch_decode.cpp
     engine/services/scheduler/continuous_scheduler.cpp
     engine/services/prefix_cache/prefix_cache.cpp
+    engine/services/prefix_cache/reusable_prefix_cache.cpp
     engine/services/log_sink/log_sink.cpp
+    server/openai_server.cpp
     tools/dhara_bench.cpp
+    tools/dhara_autofill_embed.cpp
+    tools/dhara_autofill_bench.cpp
     layers/lm_head.cpp
     layers/attention/attention.cpp
     layers/attention/attention_mask.cpp
@@ -40,7 +44,7 @@ set(MYLLAMA_SOURCES
 
 add_executable(myllama ${MYLLAMA_SOURCES})
 target_include_directories(myllama PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ggml/include)
-target_link_libraries(myllama PRIVATE ggml ggml-base ggml-cpu)
+target_link_libraries(myllama PRIVATE ggml ggml-base ggml-cpu pthread)
 
 add_executable(test_paged_kv_pool
     tests/test_paged_kv_pool.cpp
@@ -60,7 +64,57 @@ target_link_libraries(test_prompt_integrity PRIVATE ggml ggml-base ggml-cpu)
 
 enable_testing()
 add_test(NAME paged_kv_pool COMMAND test_paged_kv_pool)
+set_tests_properties(paged_kv_pool PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME prompt_integrity COMMAND test_prompt_integrity)
+set_tests_properties(prompt_integrity PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+
+add_executable(test_continuous_scheduler
+    tests/test_continuous_scheduler.cpp
+    engine/model_runner.cpp
+    engine/services/kv_cache/kv_cache.cpp
+    engine/services/kv_cache/paged_kv_pool.cpp
+    engine/services/kv_cache/continuous_batch.cpp
+    engine/services/batch_decode/batch_decode.cpp
+    engine/services/scheduler/continuous_scheduler.cpp
+    engine/services/prefix_cache/reusable_prefix_cache.cpp
+    engine/tensor_debug.cpp
+    engine/services/log_sink/log_sink.cpp
+    models/gemma3.cpp
+    models/model.cpp
+    tokenizer/vocab.cpp
+    utils/gguf.cpp
+    layers/lm_head.cpp
+    layers/attention/attention.cpp
+    layers/attention/attention_mask.cpp
+)
+target_include_directories(test_continuous_scheduler PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ggml/include)
+target_link_libraries(test_continuous_scheduler PRIVATE ggml ggml-base ggml-cpu)
+add_test(NAME continuous_scheduler COMMAND test_continuous_scheduler)
+set_tests_properties(continuous_scheduler PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+
+add_executable(test_reusable_prefix_cache
+    tests/test_reusable_prefix_cache.cpp
+    engine/model_runner.cpp
+    engine/services/kv_cache/kv_cache.cpp
+    engine/services/kv_cache/paged_kv_pool.cpp
+    engine/services/kv_cache/continuous_batch.cpp
+    engine/services/batch_decode/batch_decode.cpp
+    engine/services/scheduler/continuous_scheduler.cpp
+    engine/services/prefix_cache/reusable_prefix_cache.cpp
+    engine/tensor_debug.cpp
+    engine/services/log_sink/log_sink.cpp
+    models/gemma3.cpp
+    models/model.cpp
+    tokenizer/vocab.cpp
+    utils/gguf.cpp
+    layers/lm_head.cpp
+    layers/attention/attention.cpp
+    layers/attention/attention_mask.cpp
+)
+target_include_directories(test_reusable_prefix_cache PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ggml/include)
+target_link_libraries(test_reusable_prefix_cache PRIVATE ggml ggml-base ggml-cpu)
+add_test(NAME reusable_prefix_cache COMMAND test_reusable_prefix_cache)
+set_tests_properties(reusable_prefix_cache PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 
 # Optional local binary for chunked-prefill experiments (not a CTest by default).
 # Build with: cmake --build build --target test_chunked_prefill  (after adding sources if needed)

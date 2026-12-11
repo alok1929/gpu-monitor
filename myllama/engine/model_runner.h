@@ -9,10 +9,28 @@
 #include "ggml-backend.h"
 #include "ggml-alloc.h"
 
+#include <cstdio>
+#include <vector>
+
 namespace myllama {
 
 struct BatchSequence;
 struct BatchForwardResult;
+
+// Accumulated when ContextParams::profile_layers is true (zero cost when off).
+struct ForwardProfileStats {
+    int    calls = 0;
+    double embed_ms = 0;
+    double kv_alloc_ms = 0;
+    double mask_ms = 0;
+    double graph_setup_ms = 0;
+    double compute_ms = 0;
+    double total_ms = 0;
+    // Filled by profile_decoder_layers() — one sample pass, not every forward.
+    std::vector<double> layer_total_ms;
+    double final_norm_ms = 0;
+    double lm_head_ms = 0;
+};
 
 struct ModelRunner {
     const gemma3_model * model = nullptr;
@@ -23,10 +41,16 @@ struct ModelRunner {
     KvCache        kv;
     std::vector<char> graph_mem;
     std::vector<char> forward_graph_mem;
+    ForwardProfileStats profile;
 
     void init(const gemma3_model & m, const ContextParams & cp_);
     void free();
     ~ModelRunner() { free(); }
+
+    void reset_profile();
+    void print_profile(FILE * out = stdout) const;
+    // Optional expensive pass: time each decoder layer on tokens (diagnostic only).
+    void profile_decoder_layers(const std::vector<int32_t> & tokens);
 
     // Tokenize prompt, embed, run each layer's pre-attention path through RoPE; print debug values.
     void trace_rope_for_prompt(const Vocab & vocab, const std::string & prompt);
@@ -47,6 +71,8 @@ struct ModelRunner {
 
     // Prefill one chunk into an arbitrary slot (segmented batch of size 1).
     std::vector<float> forward_slot_chunk(int slot, const std::vector<int32_t> & tokens, int pos_start);
+    bool try_forward_slot_chunk(int slot, const std::vector<int32_t> & tokens, int pos_start,
+                                std::vector<float> & out_logits);
 
     // Shared-prefix API: prefill once, attach many sequences, release when done.
     int  prefill_shared_prefix(const std::vector<int32_t> & tokens);

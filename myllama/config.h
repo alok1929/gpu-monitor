@@ -20,6 +20,11 @@ struct ContextParams {
     int kv_grow_blocks    = 32;
     int kv_max_blocks     = 0;
     size_t kv_max_bytes   = 0;
+    // Cross-request reusable exact-token prefix cache (off by default for baselines).
+    bool prefix_cache = false;
+    int  prefix_cache_max_entries = 64;
+    // Optional per-layer timing (zero cost when false).
+    bool profile_layers = false;
 };
 
 } // namespace myllama

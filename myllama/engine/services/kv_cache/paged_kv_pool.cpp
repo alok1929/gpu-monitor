@@ -329,20 +329,67 @@ int PagedKvPool::capture_prefix(int slot) {
     }
     Slot & S = slots[slot];
     if (S.seq_len <= 0) MYLLAMA_ABORT("capture_prefix empty slot %d", slot);
+    return capture_prefix_range(slot, S.seq_len);
+}
+
+int PagedKvPool::capture_prefix_range(int slot, int token_len) {
+    if (slot < 0 || slot >= max_slots || !slots[slot].used) {
+        MYLLAMA_ABORT("capture_prefix_range bad slot %d", slot);
+    }
+    Slot & S = slots[slot];
+    if (token_len <= 0 || token_len > S.seq_len) {
+        MYLLAMA_ABORT("capture_prefix_range bad len %d (seq_len=%d)", token_len, S.seq_len);
+    }
+    const int n_blocks = blocks_for_seq_len(token_len);
+    if (n_blocks > (int) S.page_blocks.size()) {
+        MYLLAMA_ABORT("capture_prefix_range blocks missing slot=%d", slot);
+    }
 
     PrefixEntry e;
     e.live = true;
-    e.token_len = S.seq_len;
-    e.blocks = S.page_blocks;
+    e.token_len = token_len;
+    e.blocks.assign(S.page_blocks.begin(), S.page_blocks.begin() + n_blocks);
     for (int b : e.blocks) retain_block(b);
 
     const int id = next_prefix_id++;
     if ((int) prefixes.size() <= id) prefixes.resize(id + 1);
     prefixes[id] = std::move(e);
 
-    S.prefix_id = id;
-    S.prefix_blocks = (int) S.page_blocks.size();
+    // Keep slot bookkeeping aligned with the longest capture on this slot.
+    if (token_len == S.seq_len) {
+        S.prefix_id = id;
+        S.prefix_blocks = n_blocks;
+    }
     return id;
+}
+
+int PagedKvPool::clone_prefix_truncated(int prefix_id, int token_len) {
+    if (prefix_id < 0 || prefix_id >= (int) prefixes.size() || !prefixes[prefix_id].live) {
+        MYLLAMA_ABORT("clone_prefix_truncated bad prefix_id %d", prefix_id);
+    }
+    const PrefixEntry & P = prefixes[prefix_id];
+    if (token_len <= 0 || token_len > P.token_len) {
+        MYLLAMA_ABORT("clone_prefix_truncated bad len %d (src=%d)", token_len, P.token_len);
+    }
+    const int n_blocks = blocks_for_seq_len(token_len);
+    if (n_blocks > (int) P.blocks.size()) {
+        MYLLAMA_ABORT("clone_prefix_truncated blocks missing id=%d", prefix_id);
+    }
+
+    PrefixEntry e;
+    e.live = true;
+    e.token_len = token_len;
+    e.blocks.assign(P.blocks.begin(), P.blocks.begin() + n_blocks);
+    for (int b : e.blocks) retain_block(b);
+
+    const int id = next_prefix_id++;
+    if ((int) prefixes.size() <= id) prefixes.resize(id + 1);
+    prefixes[id] = std::move(e);
+    return id;
+}
+
+bool PagedKvPool::prefix_live(int prefix_id) const {
+    return prefix_id >= 0 && prefix_id < (int) prefixes.size() && prefixes[prefix_id].live;
 }
 
 void PagedKvPool::attach_prefix(int slot, int prefix_id) {
@@ -413,6 +460,22 @@ bool PagedKvPool::ensure_private(int slot, int pos_start, int n_tokens) {
 int PagedKvPool::block_ref(int block) const {
     if (block < 0 || block >= n_blocks) return 0;
     return block_refcount[block];
+}
+
+bool PagedKvPool::has_block_budget(int extra_blocks) const {
+    if (extra_blocks <= 0) return true;
+    int available = (int) free_blocks.size();
+    int cap = n_blocks;
+    const int grow = cfg.grow_blocks > 0 ? cfg.grow_blocks : 32;
+    const int max_b = cfg.max_blocks > 0 ? cfg.max_blocks : 1 << 28;
+    while (available < extra_blocks && cap < max_b) {
+        const int add = std::min(grow, max_b - cap);
+        if (add <= 0) break;
+        if (cfg.max_bytes > 0 && (size_t) (cap + add) * block_bytes() > cfg.max_bytes) break;
+        cap += add;
+        available += add;
+    }
+    return available >= extra_blocks;
 }
 
 PoolStats PagedKvPool::stats() const {

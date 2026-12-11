@@ -75,6 +75,10 @@ DecodeStepResult decode_batch_step(ModelRunner & runner, const Vocab & vocab,
     }
 
     BatchForwardResult fwd = runner.forward_continuous_batch(batch);
+    if (!fwd.ok) {
+        result.ran = false;
+        return result;
+    }
 
     for (size_t bi = 0; bi < step_active.size(); bi++) {
         DecodeRequest & r = reqs[step_active[bi]];

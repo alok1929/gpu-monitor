@@ -49,6 +49,17 @@ int run_generate_bench(ModelRunner & runner, const Vocab & vocab, int n_tokens) 
                decode_ms, n_decoded * 1000.0 / decode_ms, n_decoded, decode_ms / n_decoded);
     }
     printf("output  : %s\n", vocab.pieces_to_text(out).c_str());
+    if (runner.cp.profile_layers) {
+        // Fused-forward stage timings (embed/kv/mask/setup/compute). Per-layer
+        // diagnostic is available via ModelRunner::profile_decoder_layers() for
+        // offline experiments; not invoked here to avoid gallocr abort paths.
+        runner.print_profile();
+        const int n_layer = runner.model ? runner.model->hparams.n_layer : 0;
+        if (n_layer > 0 && runner.profile.compute_ms > 0 && runner.profile.calls > 0) {
+            printf("  approx avg compute/layer: %.3f ms\n",
+                   (runner.profile.compute_ms / runner.profile.calls) / (double) n_layer);
+        }
+    }
     return 0;
 }
 

@@ -11,6 +11,7 @@
 #include "ggml-cpu.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <limits>
@@ -69,6 +70,100 @@ void ModelRunner::free() {
     if (galloc) { ggml_gallocr_free(galloc); galloc = nullptr; }
     if (backend) { ggml_backend_free(backend); backend = nullptr; }
     model = nullptr;
+}
+
+void ModelRunner::reset_profile() {
+    profile = ForwardProfileStats{};
+}
+
+void ModelRunner::print_profile(FILE * out) const {
+    if (profile.calls <= 0) {
+        fprintf(out, "forward profile: no samples\n");
+        return;
+    }
+    const double inv = 1.0 / profile.calls;
+    fprintf(out, "========== Forward profile (%d calls) ==========\n", profile.calls);
+    fprintf(out, "  total:       %.3f ms  (avg %.3f)\n", profile.total_ms, profile.total_ms * inv);
+    fprintf(out, "  embed:       %.3f ms  (avg %.3f)\n", profile.embed_ms, profile.embed_ms * inv);
+    fprintf(out, "  kv_alloc:    %.3f ms  (avg %.3f)\n", profile.kv_alloc_ms, profile.kv_alloc_ms * inv);
+    fprintf(out, "  mask:        %.3f ms  (avg %.3f)\n", profile.mask_ms, profile.mask_ms * inv);
+    fprintf(out, "  graph_setup: %.3f ms  (avg %.3f)\n", profile.graph_setup_ms, profile.graph_setup_ms * inv);
+    fprintf(out, "  compute:     %.3f ms  (avg %.3f)\n", profile.compute_ms, profile.compute_ms * inv);
+    if (!profile.layer_total_ms.empty()) {
+        double sum = 0;
+        for (double x : profile.layer_total_ms) sum += x;
+        fprintf(out, "  per-layer diagnostic (one pass, %zu layers), total %.3f ms:\n",
+                profile.layer_total_ms.size(), sum);
+        for (size_t i = 0; i < profile.layer_total_ms.size(); i++) {
+            fprintf(out, "    layer %2zu: %.3f ms\n", i, profile.layer_total_ms[i]);
+        }
+        fprintf(out, "    final_norm: %.3f ms  lm_head: %.3f ms\n",
+                profile.final_norm_ms, profile.lm_head_ms);
+        fprintf(out, "    avg per layer: %.3f ms\n",
+                sum / (double) profile.layer_total_ms.size());
+    }
+    fprintf(out, "================================================\n");
+}
+
+void ModelRunner::profile_decoder_layers(const std::vector<int32_t> & tokens) {
+    if (!model || tokens.empty()) return;
+    using clock = std::chrono::steady_clock;
+    const auto & hp = model->hparams;
+    // Cap diagnostic length — this path rebuilds a graph per layer.
+    const int n_tokens = std::min((int) tokens.size(), 64);
+
+    std::vector<float> embd((size_t) hp.n_embd * n_tokens);
+    model->embed_tokens(tokens.data(), n_tokens, embd.data());
+    std::vector<int32_t> positions(n_tokens);
+    for (int i = 0; i < n_tokens; i++) positions[i] = i;
+
+    std::vector<float> mask_global, mask_sliding;
+    build_attn_masks_kv(n_tokens, n_tokens, 0, hp.sliding_window, mask_global, mask_sliding);
+
+    profile.layer_total_ms.assign(hp.n_layer, 0.0);
+
+    // No KV writes in the diagnostic path (avoids gallocr conflicts with the live pool).
+    // Relative per-layer cost is still informative for CPU prefill tuning.
+    std::vector<float> hidden = embd;
+    for (int il = 0; il < hp.n_layer; il++) {
+        const auto t0 = clock::now();
+        ggml_init_params ip = { graph_mem.size(), graph_mem.data(), true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx, layer_graph_nodes_budget(), false);
+
+        ggml_tensor * inp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hp.n_embd, n_tokens);
+        ggml_set_input(inp);
+        ggml_tensor * inp_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_tokens);
+        ggml_set_input(inp_pos);
+        ggml_tensor * in_ms = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_tokens, n_tokens);
+        ggml_set_input(in_ms);
+        ggml_tensor * in_mg = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_tokens, n_tokens);
+        ggml_set_input(in_mg);
+
+        ggml_tensor * out = model->build_decoder_layer_graph(
+            ctx, gf, inp, inp_pos, in_ms, in_mg, il, nullptr,
+            /*kv=*/nullptr, /*n_kv=*/0, nullptr, nullptr);
+        if (!out || !ggml_gallocr_alloc_graph(galloc, gf)) {
+            ggml_free(ctx);
+            profile.layer_total_ms[il] = -1.0;
+            break;
+        }
+        ggml_backend_tensor_set(inp, hidden.data(), 0, hidden.size() * sizeof(float));
+        ggml_backend_tensor_set(inp_pos, positions.data(), 0, positions.size() * sizeof(int32_t));
+        ggml_backend_tensor_set(in_ms, mask_sliding.data(), 0, mask_sliding.size() * sizeof(float));
+        ggml_backend_tensor_set(in_mg, mask_global.data(), 0, mask_global.size() * sizeof(float));
+        if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+            ggml_free(ctx);
+            profile.layer_total_ms[il] = -1.0;
+            break;
+        }
+        hidden.resize((size_t) hp.n_embd * n_tokens);
+        ggml_backend_tensor_get(out, hidden.data(), 0, hidden.size() * sizeof(float));
+        ggml_free(ctx);
+        profile.layer_total_ms[il] = std::chrono::duration<double, std::milli>(clock::now() - t0).count();
+    }
+    profile.final_norm_ms = 0;
+    profile.lm_head_ms = 0;
 }
 
 void ModelRunner::trace_rope_for_prompt(const Vocab & vocab, const std::string & prompt) {
@@ -277,16 +372,26 @@ static int32_t run_forward_kv(ModelRunner & runner,
                               int decode_step, const GenerateOptions & opt,
                               const Vocab * vocab,
                               std::vector<float> * out_logits = nullptr) {
+    using clock = std::chrono::steady_clock;
+    const bool prof = runner.cp.profile_layers;
+    const auto t_all = clock::now();
+
     const gemma3_model * model = runner.model;
     const auto & hp = model->hparams;
     const int n_chunk = (int) chunk_tokens.size();
 
+    auto t0 = clock::now();
     std::vector<float> embd((size_t) hp.n_embd * n_chunk);
     model->embed_tokens(chunk_tokens.data(), n_chunk, embd.data());
+    if (prof) {
+        runner.profile.embed_ms +=
+            std::chrono::duration<double, std::milli>(clock::now() - t0).count();
+    }
 
     std::vector<int32_t> positions(n_chunk);
     for (int i = 0; i < n_chunk; i++) positions[i] = pos_start + i;
 
+    t0 = clock::now();
     if (!runner.kv.pool.seq_commit(runner.kv.slot, n_kv)) {
         MYLLAMA_ABORT("run_forward_kv: KV allocation failed (seq_len=%d)", n_kv);
     }
@@ -300,11 +405,21 @@ static int32_t run_forward_kv(ModelRunner & runner,
     runner.kv.pool.fill_write_row_indices(runner.kv.slot, pos_start, n_chunk, kv_write.data());
     runner.kv.pool.fill_gather_row_indices(runner.kv.slot, n_kv, kv_gather_i64.data());
     for (int i = 0; i < n_kv; i++) kv_gather[i] = (int32_t) kv_gather_i64[i];
+    if (prof) {
+        runner.profile.kv_alloc_ms +=
+            std::chrono::duration<double, std::milli>(clock::now() - t0).count();
+    }
 
+    t0 = clock::now();
     std::vector<float> mask_global;
     std::vector<float> mask_sliding;
     build_attn_masks_kv(n_chunk, n_kv, pos_start, hp.sliding_window, mask_global, mask_sliding);
+    if (prof) {
+        runner.profile.mask_ms +=
+            std::chrono::duration<double, std::milli>(clock::now() - t0).count();
+    }
 
+    t0 = clock::now();
     ggml_init_params ip = { runner.forward_graph_mem.size(), runner.forward_graph_mem.data(),
                             /*no_alloc=*/true };
     ggml_context * ctx = ggml_init(ip);
@@ -337,9 +452,21 @@ static int32_t run_forward_kv(ModelRunner & runner,
     ggml_backend_tensor_set(in_mask_global, mask_global.data(), 0, mask_global.size() * sizeof(float));
     ggml_backend_tensor_set(inp_kv_write, kv_write.data(), 0, kv_write.size() * sizeof(int64_t));
     ggml_backend_tensor_set(inp_kv_gather, kv_gather.data(), 0, kv_gather.size() * sizeof(int32_t));
+    if (prof) {
+        runner.profile.graph_setup_ms +=
+            std::chrono::duration<double, std::milli>(clock::now() - t0).count();
+    }
 
+    t0 = clock::now();
     if (ggml_backend_graph_compute(runner.backend, gf) != GGML_STATUS_SUCCESS) {
         MYLLAMA_ABORT("forward graph compute failed");
+    }
+    if (prof) {
+        runner.profile.compute_ms +=
+            std::chrono::duration<double, std::milli>(clock::now() - t0).count();
+        runner.profile.total_ms +=
+            std::chrono::duration<double, std::milli>(clock::now() - t_all).count();
+        runner.profile.calls++;
     }
 
     if (vocab && trace_enabled(opt)) {
@@ -465,8 +592,8 @@ BatchForwardResult ModelRunner::forward_continuous_batch(const std::vector<Batch
             for (size_t rj = 0; rj < si; rj++) {
                 kv.pool.rollback_slot(seqs[rj].slot, prior_seq_len[rj]);
             }
-            MYLLAMA_ABORT("forward_continuous_batch: KV allocation failed (slot=%d seq_len=%d)",
-                          seqs[si].slot, n_kv_per_seq[si]);
+            out.ok = false;
+            return out;
         }
     }
     for (size_t si = 0; si < seqs.size(); si++) {
@@ -474,8 +601,8 @@ BatchForwardResult ModelRunner::forward_continuous_batch(const std::vector<Batch
             for (size_t rj = 0; rj < seqs.size(); rj++) {
                 kv.pool.rollback_slot(seqs[rj].slot, prior_seq_len[rj]);
             }
-            MYLLAMA_ABORT("forward_continuous_batch: KV COW allocation failed (slot=%d)",
-                          seqs[si].slot);
+            out.ok = false;
+            return out;
         }
     }
 
@@ -591,10 +718,20 @@ BatchForwardResult ModelRunner::forward_continuous_batch(const std::vector<Batch
 
 std::vector<float> ModelRunner::forward_slot_chunk(int slot, const std::vector<int32_t> & tokens,
                                                    int pos_start) {
-    if (tokens.empty()) MYLLAMA_ABORT("forward_slot_chunk: empty");
+    std::vector<float> logits;
+    if (!try_forward_slot_chunk(slot, tokens, pos_start, logits)) {
+        MYLLAMA_ABORT("forward_slot_chunk: KV forward failed");
+    }
+    return logits;
+}
+
+bool ModelRunner::try_forward_slot_chunk(int slot, const std::vector<int32_t> & tokens,
+                                         int pos_start, std::vector<float> & out_logits) {
+    if (tokens.empty()) return false;
     BatchForwardResult r = forward_continuous_batch({{slot, tokens, pos_start}});
-    if (r.logits.empty()) MYLLAMA_ABORT("forward_slot_chunk: no logits");
-    return r.logits[0];
+    if (!r.ok || r.logits.empty()) return false;
+    out_logits = std::move(r.logits[0]);
+    return true;
 }
 
 std::string ModelRunner::generate_greedy(const Vocab & vocab, const std::string & prompt,

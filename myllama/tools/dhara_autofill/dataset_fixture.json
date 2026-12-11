@@ -1,0 +1,386 @@
+{
+  "kyds": {
+    "dataset_name": "Delhi Vital Statistics 2024",
+    "department": "Directorate of Economics and Statistics",
+    "modality": "Tables from PDF and Excel",
+    "update_frequency": "Annual",
+    "notes": "Representative multi-group fixture for myllama autofill harness."
+  },
+  "shared_pdf_context": "You are processing page 12 of a government statistical PDF. You have two jobs on\nthis page, in order, in this same response:\n\nA. RECONSTRUCT each table on the page.\nB. UNDERSTAND what each reconstructed table means (initial semantic classification only).\n\nYou are given one or more independent extractions of the same page's table(s) by detection\nstrategies (pymupdf_lines_strict / pymupdf_lines for ruled borders, and pymupdf_text for\nwhitespace alignment), plus the raw page text for grounding. The strategies frequently\ndisagree: one may merge two columns, split a multi-line header across rows, drop a footnote, or misread a\nnumeric column. Candidates with different vertical positions are DIFFERENT tables.\n\nRaw page text:\nTABLE 4.12 LIVE BIRTHS BY BIRTH ORDER AND BIRTH WEIGHT (URBAN)\nYear Mid Year Population No. of Births Birth Rate\n2011 120.5 45.2 18.1\n2012 122.1 46.0 18.3\n\n\nExtracted candidates:\nCandidate pymupdf_lines_strict:\ntitle: LIVE BIRTHS BY BIRTH ORDER AND BIRTH WEIGHT (URBAN)\ncolumns: Year | Mid Year Population (In Lakhs) | No. of Births (In Lakhs) | Birth Rate\nrows:\n2011\t120.5\t45.2\t18.1\n2012\t122.1\t46.0\t18.3\n\n\nExpect 1 table on this page.\nTASK A -- RECONSTRUCT THE TABLE:\n- Reconcile the candidate extractions into ONE clean, correct table per distinct table on the page.\n- Count the DISTINCT physical tables from ruled-border candidates (pymupdf_lines_strict /\n  pymupdf_lines) that have different vertical positions / captions. You MUST emit that many\n  separate tables in \"tables\" (one object each). Do NOT merge two ruled candidates \u2014 or their\n  rows \u2014 into a single output table unless the raw text makes clear they are literally one table\n  split by a page/column break (same header, no new caption in between). When in doubt, keep\n  them as separate tables; a pymupdf_text candidate that spans multiple captions is a\n  whitespace-alignment artifact, not evidence that the underlying tables should be combined.\n- NEVER invent a value that isn't present in at least one candidate or the raw text.\n- Prefer whichever candidate got a given row/column right; you may combine cells from different\n  candidates that describe the SAME physical table (same bbox / same caption), not across tables.\n- If candidates disagree on a cell and you can't tell which is right from the raw text, keep the\n  pymupdf_lines_strict (or pymupdf_lines) value and add a note in \"uncertain_cells\".\n- Flatten multi-row / merged headers into ONE name per physical data column. Do NOT promote a\n  spanning group label into its own extra column.\n  Example \u2014 source header grid:\n      Year | In Lakhs (spans 2 cols) | *Birth Rate\n           | Mid Year Population | No. of Births |\n    Correct columns (4): [\"Year\", \"Mid Year Population as on 1st July (In Lakhs)\",\n    \"No. of Births (In Lakhs)\", \"*Birth Rate\"]\n    WRONG (5 phantom columns): [\"Year\", \"In Lakhs\", \"Birth Rate\", \"Mid Year Population\", \"No. of Births\"]\n  Every data row length MUST equal len(columns); values stay under their leaf headers.\n- Column names in the output MUST be unique. If the same leaf header (e.g. a year, \"Male\"/\"Female\",\n  or a repeated sub-metric) appears under two different parent groups, you MUST fold the parent group\n  into the name so the two columns read differently (e.g. \"2023-24 (Sanctioned)\" and\n  \"2023-24 (Released)\", or \"Male (Institutional Births)\" and \"Male (Non-Institutional Births)\").\n  Never emit two columns with the identical name.\n- SECTION / CATEGORY HEADER ROWS: a row that only has a value in the first 1-2 columns (e.g. a letter\n  or index like \"A\"/\"B\" plus a group label like \"Vital Rates (per 1000)\") and is blank in every measure\n  column is a section heading for the rows below it, not a data point to discard. Keep it as its own\n  row with the group label in place and null in the other columns -- do NOT silently drop it (that loses\n  the grouping context for every row underneath) and do NOT invent values to fill it in.\n- BLANK-STUB / PERCENTAGE CONTINUATION ROWS: when a ruled table alternates a labelled row (e.g. Year\n  \"1991\" with absolute counts) with a following row whose first cell is empty but other cells hold\n  values \u2014 especially parenthetical shares like \"(10.6)\", \"(13.6)\", or \"*(45.18)\" \u2014 that second row is\n  REAL DATA, not a footnote and not a \"(1)(2)(3)\" column-index strip. You MUST emit it as its own row\n  with null/empty in the blank stub column and the parenthetical values preserved exactly (including\n  parentheses and leading \"*\"). Never collapse it into the previous year row and never omit it.\n- SEX-PAIR ROWS (M then F): cause-of-death and similar tables list each disease twice \u2014 Male then Female.\n  The Female row often has empty S.No. / disease-name cells. Candidates may also arrive with M/F and age\n  values already split into separate rows. You MUST keep one output row per sex line (never merge M and F\n  into one cell, never stack \"M F M F\" or multiple age values inside a single cell). Preserve empty stub\n  cells on the F row.\n- AGE-BAND COLUMNS: when the PDF grid shows many age columns (<1, 1-4, \u2026, Not stated) plus Total under an\n  \"Age in Years\" group, emit EVERY leaf as its own column (typically ~11 age bands + Total). Do NOT collapse\n  them into one \"Age\" column or pack multiple numbers into the last cell.\n- IDENTITY STUB COLUMNS: keep S.No. / serial and Name of the Disease (or equivalent label columns) as their\n  own columns to the left of Sex. Never drop them and start the table at Sex \u2014 that loses the disease\n  hierarchy and makes every measure row ambiguous. Also keep section banner rows (e.g. \"I CERTAIN INFECTIOUS\n  AND PARASITIC DISEASES \u2026\") that have labels in the stub columns and blank measures.\n- For \"title\", use the descriptive caption visible in the table or page text\n  (e.g. \"LIVE BIRTHS BY BIRTH ORDER AND BIRTH WEIGHT (URBAN)\"). Do NOT use a short\n  table identifier alone as the title (e.g. \"TABLE: B-22\", \"Table B-6\", \"Statement 4.1\").\n  If both a short id row and a descriptive caption appear, put the id in \"notes\" as\n  \"table_id: \u2026\" and the descriptive text in \"title\". Preserve a description if visible.\n- SYMBOLIC / ICON CELLS (especially Direction / Trend / Change columns):\n  PDF extractors often emit private-use or icon-font glyphs for green/red trend arrows instead of real text.\n  ONLY when a Direction / Trend / Change column is already present in the candidates or clearly visible\n  as a table header in the raw text:\n    * Interpret upward / green / \"increase\" arrows as the cell value \"up\"\n    * Interpret downward / red / \"decrease\" arrows as the cell value \"down\"\n    * Write \"up\" or \"down\" in the reconstructed \"rows\" (never leave the raw arrow glyph / tofu / \ufffd).\n    * Every row MUST include that Direction/Trend cell \u2014 the rows array length must equal the columns\n      array length. Do not declare a Direction column and then omit that cell from the row.\n    * If you cannot tell whether an arrow is up or down, still put your best guess (\"up\" or \"down\") in the\n      cell, add a note in \"uncertain_cells\", and flag the column for human review (see Task B input_type).\n  Do NOT invent, append, or fill a Direction / Trend / Change column when none exists in the source\n  table. If the table has no such column, omit it entirely (do not invent up/down values).\n\nTASK B -- UNDERSTAND THE TABLE (initial semantic classification only):\nAfter reconstructing a table, determine what it appears to mean, using the page text, table title, headers,\nextracted values, and any notes/footnotes as context.\n\nAt table level, identify where possible: domain, subject, entity, table_type, geography, time_period,\nfrequency, unit. Each of these is an object:\n  {\"value\": ..., \"human_review_needed\": true|false, \"input_type\": \"dropdown\"|\"inputbox\"|null,\n   \"input_options\": [...]|null, \"human_review_reason\": \"...\"|null}\n-- see the human_review_needed / input_type rules below.\n\nAt column level, for each column identify:\n- \"role\": one of \"identifier\", \"dimension\", \"measure\", \"attribute\", \"unknown\"\n- \"c",
+  "groups": [
+    {
+      "id": "g1",
+      "title": "D-8 - Deaths By Age, Occupation And Sex",
+      "table_facts": {
+        "filename": "D-8_rural_deaths.pdf",
+        "source_kind": "tables",
+        "sheets": [
+          {
+            "sheet_name": "D-8",
+            "tables": [
+              {
+                "title_context": "D-8 - Deaths By Age, Occupation And Sex",
+                "column_names": [
+                  "Age group",
+                  "Occupation",
+                  "Sex",
+                  "Deaths"
+                ],
+                "sample_rows": [
+                  [
+                    "Under 15",
+                    "PROFESSIONAL / TECHNICAL RELATED WORKERS",
+                    "MALE",
+                    "12"
+                  ],
+                  [
+                    "70 and above",
+                    "PROFESSIONAL / TECHNICAL RELATED WORKERS",
+                    "FEMALE",
+                    "6"
+                  ]
+                ],
+                "row_count": 120
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "g2",
+      "title": "Population by Age and Sex",
+      "table_facts": {
+        "filename": "population_age_sex.xlsx",
+        "source_kind": "tables",
+        "sheets": [
+          {
+            "sheet_name": "Table 1",
+            "tables": [
+              {
+                "title_context": "Population by Age and Sex",
+                "column_names": [
+                  "District",
+                  "Age group",
+                  "Male",
+                  "Female",
+                  "Total"
+                ],
+                "sample_rows": [
+                  [
+                    "MCD",
+                    "0-4",
+                    "10234",
+                    "9871",
+                    "20105"
+                  ]
+                ],
+                "row_count": 48
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "g3",
+      "title": "Births by District and Sex",
+      "table_facts": {
+        "filename": "births_district.csv",
+        "source_kind": "tables",
+        "sheets": [
+          {
+            "sheet_name": "S-1",
+            "tables": [
+              {
+                "title_context": "Births by District and Sex",
+                "column_names": [
+                  "District",
+                  "Male",
+                  "Female",
+                  "Total"
+                ],
+                "sample_rows": [
+                  [
+                    "MCD",
+                    "786",
+                    "594",
+                    "1380"
+                  ]
+                ],
+                "row_count": 12
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "g4",
+      "title": "Causes of Death by Geography",
+      "table_facts": {
+        "filename": "causes_geo.pdf",
+        "source_kind": "tables",
+        "sheets": [
+          {
+            "sheet_name": "Causes",
+            "tables": [
+              {
+                "title_context": "Causes of Death by Geography",
+                "column_names": [
+                  "Geography",
+                  "ICD chapter",
+                  "Deaths"
+                ],
+                "sample_rows": [
+                  [
+                    "Urban MCD",
+                    "Diseases of the circulatory system",
+                    "410"
+                  ]
+                ],
+                "row_count": 64
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "tasks": [
+    {
+      "type": "catalogue_nmds",
+      "group_id": "g1",
+      "field_id": "_catalogue",
+      "user_blob": "{\n\"excel_facts\": {\n\"filename\": \"D-8_rural_deaths.pdf\",\n\"source_kind\": \"tables\",\n\"sheets\": [\n{\n\"sheet_name\": \"D-8\",\n\"tables\": [\n{\n\"title_context\": \"D-8 - Deaths By Age, Occupation And Sex\",\n\"column_names\": [\n\"Age group\",\n\"Occupation\",\n\"Sex\",\n\"Deaths\"\n],\n\"sample_rows\": [\n[\n\"Under 15\",\n\"PROFESSIONAL / TECHNICAL RELATED WORKERS\",\n\"MALE\",\n\"12\"\n],\n[\n\"70 and above\",\n\"PROFESSIONAL / TECHNICAL RELATED WORKERS\",\n\"FEMALE\",\n\"6\"\n]\n],\n\"row_count\": 120\n}\n]\n}\n]\n},\n\"dataset_context\": {\n\"dataset_name\": \"Delhi Vital Statistics 2024\",\n\"department\": \"Directorate of Economics and Statistics\",\n\"modality\": \"Tables from PDF and Excel\",\n\"update_frequency\": \"Annual\",\n\"notes\": \"Representative multi-group fixture for myllama autofill harness.\"\n}\n}",
+      "instructions": "Return JSON with keys: description, key_statistics, remarks (see nmds_llm COMPACT)."
+    },
+    {
+      "type": "task_b_field",
+      "group_id": "g1",
+      "field_id": "domain",
+      "suffix": "\n\nNow return ONLY the classification for the single field \"domain\". Respond with a JSON object: {\"domain\": {\"value\": ..., \"human_review_needed\": false, \"input_type\": null, \"input_options\": null, \"human_review_reason\": null}}}}. Valid JSON only.\n"
+    },
+    {
+      "type": "task_b_field",
+      "group_id": "g1",
+      "field_id": "subject",
+      "suffix": "\n\nNow return ONLY the classification for the single field \"subject\". Respond with a JSON object: {\"subject\": {\"value\": ..., \"human_review_needed\": false, \"input_type\": null, \"input_options\": null, \"human_review_reason\": null}}}}. Valid JSON only.\n"
+    },
+    {
+      "type": "task_b_field",
+      "group_id": "g1",
+      "field_id": "entity",
+      "suffix": "\n\nNow return ONLY the classification for the single field \"entity\". Respond with a JSON object: {\"entity\": {\"value\": ..., \"human_review_needed\": false, \"input_type\": null, \"input_options\": null, \"human_review_reason\": null}}}}. Valid JSON only.\n"
+    },
+    {
+      "type": "task_b_field",
+      "group_id": "g1",
+      "field_id": "table_type",
+      "suffix": "\n\nNow return ONLY the classification for the single field \"table_type\". Respond with a JSON object: {\"table_type\": {\"value\": ..., \"human_review_needed\": false, \"input_type\": null, \"input_options\": null, \"human_review_reason\": null}}}}. Valid JSON only.\n"
+    },
+    {
+      "type": "task_b_field",
+      "group_id": "g1",
+      "field_id": "geography",
+      "suffix": "\n\nNow return ONLY the classification for the single field \"geography\". Respond with a JSON object: {\"geography\": {\"value\": ..., \"human_review_needed\": false, \"input_type\": null, \"input_options\": null, \"human_review_reason\": null}}}}. Valid JSON only.\n"
+    },
+    {
+      "type": "task_b_field",
+      "group_id": "g1",
+      "field_id": "time_period",
+      "suffix": "\n\nNow return ONLY the classification for the single field \"time_period\". Respond with a JSON object: {\"time_period\": {\"value\": ..., \"human_review_needed\": false, \"input_type\": null, \"input_options\": null, \"human_review_reason\": null}}}}. Valid JSON only.\n"
+    },
+    {
+      "type": "task_b_field",
+      "group_id": "g1",
+      "field_id": "frequency",
+      "suffix": "\n\nNow return ONLY the classification for the single field \"frequency\". Respond with a JSON object: {\"frequency\": {\"value\": ..., \"human_review_needed\": false, \"input_type\": null, \"input_options\": null, \"human_review_reason\": null}}}}. Valid JSON only.\n"
+    },
+    {
+      "type": "task_b_field",
+      "group_id": "g1",
+      "field_id": "unit",
+      "suffix": "\n\nNow return ONLY the classification for the single field \"unit\". Respond with a JSON object: {\"unit\": {\"value\": ..., \"human_review_needed\": false, \"input_type\": null, \"input_options\": null, \"human_review_reason\": null}}}}. Valid JSON only.\n"
+    },
+    {
+      "type": "catalogue_nmds",
+      "group_id": "g2",
+      "field_id": "_catalogue",
+      "user_blob": "{\n\"excel_facts\": {\n\"filename\": \"population_age_sex.xlsx\",\n\"source_kind\": \"tables\",\n\"sheets\": [\n{\n\"sheet_name\": \"Table 1\",\n\"tables\": [\n{\n\"title_context\": \"Population by Age and Sex\",\n\"column_names\": [\n\"District\",\n\"Age group\",\n\"Male\",\n\"Female\",\n\"Total\"\n],\n\"sample_rows\": [\n[\n\"MCD\",\n\"0-4\",\n\"10234\",\n\"9871\",\n\"20105\"\n]\n],\n\"row_count\": 48\n}\n]\n}\n]\n},\n\"dataset_context\": {\n\"dataset_name\": \"Delhi Vital Statistics 2024\",\n\"department\": \"Directorate of Economics and Statistics\",\n\"modality\": \"Tables from PDF and Excel\",\n\"update_frequency\": \"Annual\",\n\"notes\": \"Representative multi-group fixture for myllama autofill harness.\"\n}\n}",
+      "instructions": "Return JSON with keys: description, key_statistics, remarks (see nmds_llm COMPACT)."
+    },
+    {
+      "type": "task_b_field",
+      "group_id": "g2",
+      "field_id": "domain",
+      "suffix": "\n\nNow return ONLY the classification for the single field \"domain\". Respond with a JSON object: {\"domain\": {\"value\": ..., \"human_review_needed\": false, \"input_type\": null, \"input_options\": null, \"human_review_reason\": null}}}}. Valid JSON only.\n"
+    },
+    {
+      "type": "task_b_field",
+      "group_id": "g2",
+      "field_id": "subject",
+      "suffix": "\n\nNow return ONLY the classification for the single field \"subject\". Respond with a JSON object: {\"subject\": {\"value\": ..., \"human_review_needed\": false, \"input_type\": null, \"input_options\": null, \"human_review_reason\": null}}}}. Valid JSON only.\n"
+    },
+    {
+      "type": "task_b_field",
+      "group_id": "g2",
+      "field_id": "entity",
+      "suffix": "\n\nNow return ONLY the classification for the single field \"entity\". Respond with a JSON object: {\"entity\": {\"value\": ..., \"human_review_needed\": false, \"input_type\": null, \"input_options\": null, \"human_review_reason\": null}}}}. Valid JSON only.\n"
+    },
+    {
+      "type": "task_b_field",
+      "group_id": "g2",
+      "field_id": "table_type",
+      "suffix": "\n\nNow return ONLY the classification for the single field \"table_type\". Respond with a JSON object: {\"table_type\": {\"value\": ..., \"human_review_needed\": false, \"input_type\": null, \"input_options\": null, \"human_review_reason\": null}}}}. Valid JSON only.\n"
+    },
+    {
+      "type": "task_b_field",
+      "group_id": "g2",
+      "field_id": "geography",
+      "suffix": "\n\nNow return ONLY the classification for the single field \"geography\". Respond with a JSON object: {\"geography\": {\"value\": ..., \"human_review_needed\": false, \"input_type\": null, \"input_options\": null, \"human_review_reason\": null}}}}. Valid JSON only.\n"
+    },
+    {
+      "type": "task_b_field",
+      "group_id": "g2",
+      "field_id": "time_period",
+      "suffix": "\n\nNow return ONLY the classification for the single field \"time_period\". Respond with a JSON object: {\"time_period\": {\"value\": ..., \"human_review_needed\": false, \"input_type\": null, \"input_options\": null, \"human_review_reason\": null}}}}. Valid JSON only.\n"
+    },
+    {
+      "type": "task_b_field",
+      "group_id": "g2",
+      "field_id": "frequency",
+      "suffix": "\n\nNow return ONLY the classification for the single field \"frequency\". Respond with a JSON object: {\"frequency\": {\"value\": ..., \"human_review_needed\": false, \"input_type\": null, \"input_options\": null, \"human_review_reason\": null}}}}. Valid JSON only.\n"
+    },
+    {
+      "type": "task_b_field",
+      "group_id": "g2",
+      "field_id": "unit",
+      "suffix": "\n\nNow return ONLY the classification for the single field \"unit\". Respond with a JSON object: {\"unit\": {\"value\": ..., \"human_review_needed\": false, \"input_type\": null, \"input_options\": null, \"human_review_reason\": null}}}}. Valid JSON only.\n"
+    },
+    {
+      "type": "catalogue_nmds",
+      "group_id": "g3",
+      "field_id": "_catalogue",
+      "user_blob": "{\n\"excel_facts\": {\n\"filename\": \"births_district.csv\",\n\"source_kind\": \"tables\",\n\"sheets\": [\n{\n\"sheet_name\": \"S-1\",\n\"tables\": [\n{\n\"title_context\": \"Births by District and Sex\",\n\"column_names\": [\n\"District\",\n\"Male\",\n\"Female\",\n\"Total\"\n],\n\"sample_rows\": [\n[\n\"MCD\",\n\"786\",\n\"594\",\n\"1380\"\n]\n],\n\"row_count\": 12\n}\n]\n}\n]\n},\n\"dataset_context\": {\n\"dataset_name\": \"Delhi Vital Statistics 2024\",\n\"department\": \"Directorate of Economics and Statistics\",\n\"modality\": \"Tables from PDF and Excel\",\n\"update_frequency\": \"Annual\",\n\"notes\": \"Representative multi-group fixture for myllama autofill harness.\"\n}\n}",
+      "instructions": "Return JSON with keys: description, key_statistics, remarks (see nmds_llm COMPACT)."
+    },
+    {
+      "type": "task_b_field",
+      "group_id": "g3",
+      "field_id": "domain",
+      "suffix": "\n\nNow return ONLY the classification for the single field \"domain\". Respond with a JSON object: {\"domain\": {\"value\": ..., \"human_review_needed\": false, \"input_type\": null, \"input_options\": null, \"human_review_reason\": null}}}}. Valid JSON only.\n"
+    },
+    {
+      "type": "task_b_field",
+      "group_id": "g3",
+      "field_id": "subject",
+      "suffix": "\n\nNow return ONLY the classification for the single field \"subject\". Respond with a JSON object: {\"subject\": {\"value\": ..., \"human_review_needed\": false, \"input_type\": null, \"input_options\": null, \"human_review_reason\": null}}}}. Valid JSON only.\n"
+    },
+    {
+      "type": "task_b_field",
+      "group_id": "g3",
+      "field_id": "entity",
+      "suffix": "\n\nNow return ONLY the classification for the single field \"entity\". Respond with a JSON object: {\"entity\": {\"value\": ..., \"human_review_needed\": false, \"input_type\": null, \"input_options\": null, \"human_review_reason\": null}}}}. Valid JSON only.\n"
+    },
+    {
+      "type": "task_b_field",
+      "group_id": "g3",
+      "field_id": "table_type",
+      "suffix": "\n\nNow return ONLY the classification for the single field \"table_type\". Respond with a JSON object: {\"table_type\": {\"value\": ..., \"human_review_needed\": false, \"input_type\": null, \"input_options\": null, \"human_review_reason\": null}}}}. Valid JSON only.\n"
+    },
+    {
+      "type": "task_b_field",
+      "group_id": "g3",
+      "field_id": "geography",
+      "suffix": "\n\nNow return ONLY the classification for the single field \"geography\". Respond with a JSON object: {\"geography\": {\"value\": ..., \"human_review_needed\": false, \"input_type\": null, \"input_options\": null, \"human_review_reason\": null}}}}. Valid JSON only.\n"
+    },
+    {
+      "type": "task_b_field",
+      "group_id": "g3",
+      "field_id": "time_period",
+      "suffix": "\n\nNow return ONLY the classification for the single field \"time_period\". Respond with a JSON object: {\"time_period\": {\"value\": ..., \"human_review_needed\": false, \"input_type\": null, \"input_options\": null, \"human_review_reason\": null}}}}. Valid JSON only.\n"
+    },
+    {
+      "type": "task_b_field",
+      "group_id": "g3",
+      "field_id": "frequency",
+      "suffix": "\n\nNow return ONLY the classification for the single field \"frequency\". Respond with a JSON object: {\"frequency\": {\"value\": ..., \"human_review_needed\": false, \"input_type\": null, \"input_options\": null, \"human_review_reason\": null}}}}. Valid JSON only.\n"
+    },
+    {
+      "type": "task_b_field",
+      "group_id": "g3",
+      "field_id": "unit",
+      "suffix": "\n\nNow return ONLY the classification for the single field \"unit\". Respond with a JSON object: {\"unit\": {\"value\": ..., \"human_review_needed\": false, \"input_type\": null, \"input_options\": null, \"human_review_reason\": null}}}}. Valid JSON only.\n"
+    },
+    {
+      "type": "catalogue_nmds",
+      "group_id": "g4",
+      "field_id": "_catalogue",
+      "user_blob": "{\n\"excel_facts\": {\n\"filename\": \"causes_geo.pdf\",\n\"source_kind\": \"tables\",\n\"sheets\": [\n{\n\"sheet_name\": \"Causes\",\n\"tables\": [\n{\n\"title_context\": \"Causes of Death by Geography\",\n\"column_names\": [\n\"Geography\",\n\"ICD chapter\",\n\"Deaths\"\n],\n\"sample_rows\": [\n[\n\"Urban MCD\",\n\"Diseases of the circulatory system\",\n\"410\"\n]\n],\n\"row_count\": 64\n}\n]\n}\n]\n},\n\"dataset_context\": {\n\"dataset_name\": \"Delhi Vital Statistics 2024\",\n\"department\": \"Directorate of Economics and Statistics\",\n\"modality\": \"Tables from PDF and Excel\",\n\"update_frequency\": \"Annual\",\n\"notes\": \"Representative multi-group fixture for myllama autofill harness.\"\n}\n}",
+      "instructions": "Return JSON with keys: description, key_statistics, remarks (see nmds_llm COMPACT)."
+    },
+    {
+      "type": "task_b_field",
+      "group_id": "g4",
+      "field_id": "domain",
+      "suffix": "\n\nNow return ONLY the classification for the single field \"domain\". Respond with a JSON object: {\"domain\": {\"value\": ..., \"human_review_needed\": false, \"input_type\": null, \"input_options\": null, \"human_review_reason\": null}}}}. Valid JSON only.\n"
+    },
+    {
+      "type": "task_b_field",
+      "group_id": "g4",
+      "field_id": "subject",
+      "suffix": "\n\nNow return ONLY the classification for the single field \"subject\". Respond with a JSON object: {\"subject\": {\"value\": ..., \"human_review_needed\": false, \"input_type\": null, \"input_options\": null, \"human_review_reason\": null}}}}. Valid JSON only.\n"
+    },
+    {
+      "type": "task_b_field",
+      "group_id": "g4",
+      "field_id": "entity",
+      "suffix": "\n\nNow return ONLY the classification for the single field \"entity\". Respond with a JSON object: {\"entity\": {\"value\": ..., \"human_review_needed\": false, \"input_type\": null, \"input_options\": null, \"human_review_reason\": null}}}}. Valid JSON only.\n"
+    },
+    {
+      "type": "task_b_field",
+      "group_id": "g4",
+      "field_id": "table_type",
+      "suffix": "\n\nNow return ONLY the classification for the single field \"table_type\". Respond with a JSON object: {\"table_type\": {\"value\": ..., \"human_review_needed\": false, \"input_type\": null, \"input_options\": null, \"human_review_reason\": null}}}}. Valid JSON only.\n"
+    },
+    {
+      "type": "task_b_field",
+      "group_id": "g4",
+      "field_id": "geography",
+      "suffix": "\n\nNow return ONLY the classification for the single field \"geography\". Respond with a JSON object: {\"geography\": {\"value\": ..., \"human_review_needed\": false, \"input_type\": null, \"input_options\": null, \"human_review_reason\": null}}}}. Valid JSON only.\n"
+    },
+    {
+      "type": "task_b_field",
+      "group_id": "g4",
+      "field_id": "time_period",
+      "suffix": "\n\nNow return ONLY the classification for the single field \"time_period\". Respond with a JSON object: {\"time_period\": {\"value\": ..., \"human_review_needed\": false, \"input_type\": null, \"input_options\": null, \"human_review_reason\": null}}}}. Valid JSON only.\n"
+    },
+    {
+      "type": "task_b_field",
+      "group_id": "g4",
+      "field_id": "frequency",
+      "suffix": "\n\nNow return ONLY the classification for the single field \"frequency\". Respond with a JSON object: {\"frequency\": {\"value\": ..., \"human_review_needed\": false, \"input_type\": null, \"input_options\": null, \"human_review_reason\": null}}}}. Valid JSON only.\n"
+    },
+    {
+      "type": "task_b_field",
+      "group_id": "g4",
+      "field_id": "unit",
+      "suffix": "\n\nNow return ONLY the classification for the single field \"unit\". Respond with a JSON object: {\"unit\": {\"value\": ..., \"human_review_needed\": false, \"input_type\": null, \"input_options\": null, \"human_review_reason\": null}}}}. Valid JSON only.\n"
+    }
+  ],
+  "catalogue_fields": [
+    "title",
+    "product",
+    "category",
+    "geography",
+    "frequency",
+    "time_period",
+    "data_source",
+    "description",
+    "last_updated",
+    "future_release",
+    "key_statistics",
+    "remarks"
+  ]
+}
