@@ -12,12 +12,21 @@ A small, readable inference engine for **Gemma 3 1B IT** (GGUF, Q4_K_M) built di
 - **Prefix caching**: compute the K/V for a shared prompt prefix once, then score many short
   suffixes against it. This is built for batch classification, such as a data harmonization tool
   asking "does this column need review?" for every column of a file.
+- **OpenAI-compatible HTTP serving** via a FastAPI layer (`python -m myllama_server`) over the same
+  C++ engine (`ContinuousScheduler` + `PagedKvPool` + `ReusablePrefixCache`), so DHARA and any
+  OpenAI SDK client can talk to myllama without a custom integration.
+
+myllama is both:
+
+1. A standalone C++ inference engine (`./build/myllama`, including `--serve`).
+2. An OpenAI-compatible model-serving runtime through FastAPI + pybind11.
 
 ## Requirements
 
-- Linux or macOS, a C++17 compiler, CMake 3.18 or newer
+- Linux (primary) or macOS, a C++17 compiler, CMake 3.18 or newer
 - About 1.5 GB of free RAM (around 0.8 GB of weights plus a KV cache of about 200 MB at 4096 context)
 - The `hf` CLI to download the model (`pip install -U huggingface_hub`)
+- For the API server: Python 3.10+, `pybind11`, FastAPI, Uvicorn
 
 ## Setup
 
@@ -28,12 +37,166 @@ cd myllama
 hf download unsloth/gemma-3-1b-it-GGUF gemma-3-1b-it-Q4_K_M.gguf --local-dir models
 
 # 2. Configure and build (CPU only; CUDA is forced off in CMakeLists.txt)
-cmake -S . -B build
+#    Also builds the pybind11 module myllama_engine when pybind11 is installed.
+pip install -r python/requirements.txt
+cmake -S . -B build -DMYLLAMA_BUILD_PYTHON=ON
 cmake --build build -j
 ```
 
-The binary is `build/myllama`. Run it from the `myllama/` directory so the default model path
+The binary is `build/myllama`. The Python extension lands at
+`python/myllama_engine*.so`. Run from the `myllama/` directory so the default model path
 `models/gemma-3-1b-it-Q4_K_M.gguf` resolves, or pass the model path as an argument.
+
+# Running myllama as an API Server
+
+Architecture:
+
+```text
+Clients (DHARA / OpenAI SDK / curl)
+        |  HTTP
+        v
+  myllama_server (FastAPI + Uvicorn)
+        |  in-process pybind11
+        v
+  MyLlamaEngine (C++ worker thread)
+        |
+        v
+  ContinuousScheduler + PagedKvPool + ReusablePrefixCache + ModelRunner
+```
+
+One shared engine per process. HTTP handlers only submit and await; the scheduler owns admission,
+prefill, decode, KV, and prefix cache. Concurrent HTTP clients can enqueue work; batching is decided
+by `ContinuousScheduler` (check `/metrics` `peak_batch_size` / `last_batch_size` — do not assume
+HTTP concurrency alone means `batch_peak > 1`).
+
+## Python environment
+
+```bash
+cd myllama
+pip install -r python/requirements.txt
+# After cmake --build, the .so is in python/
+export PYTHONPATH="$(pwd)/python:${PYTHONPATH}"
+```
+
+## Start the server
+
+```bash
+cd myllama
+PYTHONPATH=python python -m myllama_server \
+  --host 127.0.0.1 \
+  --port 8080 \
+  --model ./models/gemma-3-1b-it-Q4_K_M.gguf \
+  --model-alias gemma3:1b \
+  --prefix-cache
+```
+
+Useful flags / env vars:
+
+| Flag / env | Meaning |
+|------------|---------|
+| `--host` / `MYLLAMA_HOST` | Bind address (default `127.0.0.1`) |
+| `--port` / `MYLLAMA_PORT` | Port (default `8080`) |
+| `--model` / `MYLLAMA_MODEL` | GGUF path |
+| `--model-alias` / `MYLLAMA_MODEL_ALIAS` | Alias returned by `/v1/models` (default `gemma3:1b`) |
+| `--n-ctx` / `MYLLAMA_N_CTX` | Context length |
+| `--n-threads` / `MYLLAMA_N_THREADS` | CPU threads |
+| `--prefix-cache` / `MYLLAMA_PREFIX_CACHE` | Enable reusable prefix cache |
+| `--max-active` | Max sequences per scheduler batch |
+| `--kv-initial-blocks` | KV pool warm size |
+
+The C++ CLI `--serve` path remains available for a minimal POSIX HTTP server without Python.
+
+## Health / models / metrics
+
+```bash
+curl http://127.0.0.1:8080/health
+curl http://127.0.0.1:8080/v1/models
+curl http://127.0.0.1:8080/metrics
+```
+
+## Chat completion (curl)
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "gemma3:1b",
+    "max_tokens": 64,
+    "temperature": 0,
+    "messages": [
+      {
+        "role": "user",
+        "content": "Reply with JSON only: {\"ok\": true}"
+      }
+    ]
+  }'
+```
+
+Streaming: set `"stream": true` and read SSE (`text/event-stream`, ends with `data: [DONE]`).
+
+## Python OpenAI SDK
+
+```python
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="http://127.0.0.1:8080/v1",
+    api_key="not-needed"
+)
+
+response = client.chat.completions.create(
+    model="gemma3:1b",
+    messages=[
+        {"role": "user", "content": "Explain KV caching"}
+    ],
+    max_tokens=128,
+    temperature=0
+)
+
+print(response.choices[0].message.content)
+```
+
+## DHARA integration
+
+DHARA already speaks OpenAI-compatible HTTP via `llm_client.py`. Point it at myllama with the
+existing env vars (no DHARA code changes):
+
+```env
+LLM_BASE_URL=http://127.0.0.1:8080/v1
+DHARA_SELF_HOSTED_MODEL=gemma3:1b
+```
+
+Optional: `LLM_MODEL` overrides the model id when set. The alias must match `--model-alias`.
+
+## Concurrent requests
+
+Multiple clients may POST `/v1/chat/completions` at once. Requests enter a thread-safe queue; a
+dedicated C++ worker feeds `ContinuousScheduler`. Use `/metrics` to inspect `peak_batch_size`,
+prefix-cache hits, and KV pool stats.
+
+## Prefix cache
+
+With `--prefix-cache`, identical token prefixes can reuse KV blocks across requests
+(`ReusablePrefixCache`). Metrics: `prefix_hits`, `prefix_misses`, `prefix_tokens_reused`.
+
+## Tests
+
+```bash
+cd myllama/python
+PYTHONPATH=. pytest -q
+```
+
+API tests use a deterministic fake engine. Real Gemma checks: start the server against
+`models/gemma-3-1b-it-Q4_K_M.gguf` and exercise `/health`, chat, and concurrent curls as above.
+
+## Troubleshooting
+
+- **`ImportError: myllama_engine`**: rebuild with `-DMYLLAMA_BUILD_PYTHON=ON` and set `PYTHONPATH` to
+  `myllama/python` (where `myllama_engine*.so` is written).
+- **Unknown model**: alias must match `--model-alias` / `DHARA_SELF_HOSTED_MODEL`.
+- **`batch_peak` stays 1**: CPU waves may still serialize decode; HTTP concurrency alone is not proof
+  of fused batching — trust scheduler metrics.
+- **Port in use**: change `--port` or stop the existing `./build/myllama --serve` process.
 
 ## Commands
 
@@ -176,14 +339,17 @@ myllama/
   engine/                     Runs the model
     model_runner.cpp/h        Backend + graph allocator; generate_greedy, append_tokens,
                               kv_rollback; educational trace paths
+    runtime/myllama_engine.*  Shared engine + worker thread for FastAPI / pybind
     generate_options.h        Options for generation (verbosity, max tokens, log file)
     tensor_debug.cpp/h        Print tensor stats and slices for traces
     services/
       kv_cache/               PagedKvPool (block pages + slots), KvCache facade, continuous batch API
+      scheduler/              ContinuousScheduler (admit / prefill / decode / stream step)
       batch_inference/        BatchInference: N requests, auto concurrency, label logits
-      prefix_cache/           PrefixClassifier: single-stream prefix cache (serial)
-                              (for example Yes/No) after each suffix
+      prefix_cache/           PrefixClassifier + ReusablePrefixCache (cross-request KV reuse)
       log_sink/               trace_printf: send trace lines to stdout and/or the log file
+  server/openai_server.*      Minimal C++ `--serve` OpenAI HTTP (no Python)
+  python/myllama_server/      FastAPI OpenAI API; pybind module `myllama_engine`
 
   layers/                     Graph building blocks
     attention/

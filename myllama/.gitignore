@@ -5,6 +5,12 @@
 # CMake / compile output (repo root .gitignore also has build/)
 build/
 
+# Built pybind11 extension (cmake writes into python/)
+python/myllama_engine*.so
+python/**/*.so
+python/**/__pycache__/
+python/.pytest_cache/
+
 # Downloaded weights (large; fetch with hf-cli or your own path)
 models/*.gguf
 models/**/*.gguf

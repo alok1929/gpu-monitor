@@ -217,6 +217,57 @@ bool ContinuousScheduler::prefill_batch(ModelRunner & runner) {
     return true;
 }
 
+int ContinuousScheduler::decode_one_step(ModelRunner & runner, const Vocab & vocab,
+                                           bool close_finished) {
+    std::vector<DecodeRequest> reqs;
+    std::vector<int> ids;
+    for (auto & kv : by_id_) {
+        ScheduledRequest & r = kv.second;
+        if (r.state != SequenceState::Decoding || r.done) continue;
+        DecodeRequest d;
+        d.slot = r.slot;
+        d.max_new_tokens = r.max_new_tokens;
+        d.eos_id = r.eos_id >= 0 ? r.eos_id : vocab.eos_id;
+        d.out = r.out;
+        d.text = r.text;
+        d.seed_logits = r.seed_logits;
+        d.done = r.done;
+        reqs.push_back(std::move(d));
+        ids.push_back(r.request_id);
+    }
+    if (reqs.empty()) return 0;
+
+    DecodeStepResult step = decode_batch_step(runner, vocab, reqs, close_finished);
+    if (!step.ran && step.active_count == 0) {
+        // May have finished via seed-only EOS.
+    }
+    stats_.forward_calls += step.partial.steps;
+    if (step.active_count > 0) {
+        stats_.decode_active_sum += step.active_count;
+        stats_.decode_active_steps++;
+        stats_.max_decode_batch = std::max(stats_.max_decode_batch, step.active_count);
+    }
+
+    int completed = 0;
+    for (size_t i = 0; i < ids.size(); i++) {
+        ScheduledRequest & r = by_id_[ids[i]];
+        const std::string prev = r.text;
+        r.out = reqs[i].out;
+        r.text = reqs[i].text;
+        r.seed_logits = reqs[i].seed_logits;
+        r.done = reqs[i].done;
+        r.slot = reqs[i].slot;
+        if (r.done) {
+            r.state = SequenceState::Completed;
+            if (close_finished) finish_request(runner, r);
+            stats_.completed_count++;
+            completed++;
+        }
+        (void) prev;
+    }
+    return completed;
+}
+
 int ContinuousScheduler::decode_active(ModelRunner & runner, const Vocab & vocab,
                                          bool close_finished) {
     std::vector<DecodeRequest> reqs;
@@ -378,6 +429,27 @@ SchedulerStepResult ContinuousScheduler::run_step(ModelRunner & runner, const Vo
 
     const int n = decode_active(runner, vocab, true);
     out.decode_ran = (n > 0);
+    out.completed = n;
+
+    for (auto & kv : by_id_) {
+        if (kv.second.state == SequenceState::Cancelled && kv.second.slot >= 0) {
+            finish_request(runner, kv.second);
+        }
+    }
+    maybe_release_shared_prefix(runner);
+    return out;
+}
+
+SchedulerStepResult ContinuousScheduler::run_stream_step(ModelRunner & runner,
+                                                         const Vocab & vocab) {
+    SchedulerStepResult out;
+    stats_.iterations++;
+    out.admitted = admit_waiting(runner);
+    while (prefill_batch(runner)) {
+        out.prefill_ran = true;
+    }
+    const int n = decode_one_step(runner, vocab, true);
+    out.decode_ran = (n > 0) || out.decode_ran;
     out.completed = n;
 
     for (auto & kv : by_id_) {

@@ -118,3 +118,69 @@ set_tests_properties(reusable_prefix_cache PROPERTIES WORKING_DIRECTORY ${CMAKE_
 
 # Optional local binary for chunked-prefill experiments (not a CTest by default).
 # Build with: cmake --build build --target test_chunked_prefill  (after adding sources if needed)
+
+# ---------------------------------------------------------------------------
+# Optional pybind11 module: myllama_engine (for FastAPI myllama_server)
+# ---------------------------------------------------------------------------
+option(MYLLAMA_BUILD_PYTHON "Build pybind11 myllama_engine Python module" ON)
+if(MYLLAMA_BUILD_PYTHON)
+    set(pybind11_DIR "" CACHE PATH "pybind11Config.cmake directory")
+    find_package(Python3 COMPONENTS Interpreter Development REQUIRED)
+    find_package(pybind11 CONFIG QUIET)
+    if(NOT pybind11_FOUND)
+        execute_process(
+            COMMAND "${Python3_EXECUTABLE}" -c "import pybind11; print(pybind11.get_cmake_dir())"
+            OUTPUT_VARIABLE _pybind11_cmake_dir
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            RESULT_VARIABLE _pybind11_rc
+        )
+        if(_pybind11_rc EQUAL 0 AND EXISTS "${_pybind11_cmake_dir}/pybind11Config.cmake")
+            set(pybind11_DIR "${_pybind11_cmake_dir}")
+            find_package(pybind11 CONFIG REQUIRED)
+        endif()
+    endif()
+    if(pybind11_FOUND)
+        set(MYLLAMA_ENGINE_LIB_SOURCES
+            utils/gguf.cpp
+            models/model.cpp
+            models/gemma3.cpp
+            tokenizer/vocab.cpp
+            engine/model_runner.cpp
+            engine/prompt_build.cpp
+            engine/tensor_debug.cpp
+            engine/services/kv_cache/kv_cache.cpp
+            engine/services/kv_cache/paged_kv_pool.cpp
+            engine/services/kv_cache/continuous_batch.cpp
+            engine/services/batch_inference/batch_inference.cpp
+            engine/services/batch_decode/batch_decode.cpp
+            engine/services/scheduler/continuous_scheduler.cpp
+            engine/services/prefix_cache/prefix_cache.cpp
+            engine/services/prefix_cache/reusable_prefix_cache.cpp
+            engine/services/log_sink/log_sink.cpp
+            engine/runtime/myllama_engine.cpp
+            layers/lm_head.cpp
+            layers/attention/attention.cpp
+            layers/attention/attention_mask.cpp
+        )
+        pybind11_add_module(myllama_engine
+            python/bindings/myllama_engine_module.cpp
+            ${MYLLAMA_ENGINE_LIB_SOURCES}
+        )
+        target_include_directories(myllama_engine PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ggml/include
+        )
+        target_link_libraries(myllama_engine PRIVATE ggml ggml-base ggml-cpu)
+        # Drop the module next to the Python package for easy PYTHONPATH use.
+        set_target_properties(myllama_engine PROPERTIES
+            LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/python"
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/python"
+        )
+        message(STATUS "myllama: building Python module myllama_engine")
+    else()
+        message(WARNING "myllama: pybind11 not found; skip MYLLAMA_BUILD_PYTHON")
+    endif()
+endif()
+
+# Keep CLI binary linked with engine runtime sources when present (optional reuse).
+# openai_server.cpp remains the C++ --serve path; FastAPI uses myllama_engine.

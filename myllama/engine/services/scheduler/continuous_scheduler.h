@@ -110,8 +110,12 @@ public:
     int  admit_waiting(ModelRunner & runner);
     bool prefill_batch(ModelRunner & runner);
     int  decode_active(ModelRunner & runner, const Vocab & vocab, bool close_finished = true);
+    // Single greedy decode step for streaming / cooperative serving (not full decode_batch).
+    int  decode_one_step(ModelRunner & runner, const Vocab & vocab, bool close_finished = true);
 
     SchedulerStepResult run_step(ModelRunner & runner, const Vocab & vocab);
+    // Like run_step but one greedy decode token (for SSE streaming).
+    SchedulerStepResult run_stream_step(ModelRunner & runner, const Vocab & vocab);
     RunUntilIdleResult run_until_idle(ModelRunner & runner, const Vocab & vocab,
                                       int max_steps = 1 << 20);
 
