@@ -1,0 +1,533 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Models · GPU usage</title>
+  <style>
+    :root {
+      --bg: #12141a;
+      --panel: #1b1f2a;
+      --line: #2c3344;
+      --text: #e8ecf4;
+      --muted: #9aa3b5;
+      --accent: #3d9cf0;
+      --ok: #3ecf8e;
+      --warn: #e0a447;
+      --bad: #e25b5b;
+      --mono: "IBM Plex Mono", "SFMono-Regular", ui-monospace, monospace;
+      --sans: "IBM Plex Sans", "Segoe UI", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background:
+        radial-gradient(1100px 520px at 8% -8%, #1e2a44 0%, transparent 55%),
+        radial-gradient(800px 420px at 100% 0%, #1a2433 0%, transparent 50%),
+        var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+    }
+    header {
+      padding: 1.4rem 1.75rem 0.35rem;
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 1rem;
+    }
+    h1 { margin: 0; font-size: 1.3rem; font-weight: 600; letter-spacing: 0.02em; }
+    .meta { color: var(--muted); font-size: 0.85rem; font-family: var(--mono); }
+    main { padding: 0.75rem 1.75rem 2.5rem; display: grid; gap: 1.25rem; }
+    h2.section {
+      margin: 0 0 0.65rem;
+      font-size: 0.78rem;
+      font-weight: 600;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+    .gpu-strip {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+      gap: 0.75rem;
+    }
+    .gpu-chip {
+      background: linear-gradient(180deg, #222836, var(--panel));
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 0.75rem 0.85rem;
+      cursor: pointer;
+    }
+    .gpu-chip:hover { border-color: #4a5875; }
+    .gpu-chip h3 { margin: 0 0 0.25rem; font-size: 0.92rem; }
+    .bar {
+      height: 7px;
+      border-radius: 999px;
+      background: #0e121a;
+      overflow: hidden;
+      margin: 0.55rem 0 0.35rem;
+    }
+    .bar > span {
+      display: block;
+      height: 100%;
+      background: linear-gradient(90deg, #2f7fd4, #49c3a8);
+    }
+    .row { display: flex; justify-content: space-between; gap: 0.6rem; font-size: 0.8rem; }
+    .muted { color: var(--muted); }
+    .models {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+      gap: 0.9rem;
+    }
+    .model {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      padding: 1rem 1.05rem 1.1rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.65rem;
+    }
+    .model h3 { margin: 0; font-size: 1.02rem; font-weight: 600; }
+    .pill {
+      display: inline-block;
+      padding: 0.12rem 0.45rem;
+      border-radius: 999px;
+      border: 1px solid var(--line);
+      font-size: 0.72rem;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .pill.ready { color: var(--ok); border-color: #2f6b52; }
+    .pill.loading { color: var(--warn); border-color: #8a6a2e; }
+    .pill.active { color: #7ec8ff; border-color: #3a6f9a; }
+    .pill.inactive { color: #b7c0d1; border-color: #556177; }
+    .pill.unloading { color: var(--warn); border-color: #8a6a2e; }
+    .pill.error, .pill.blocked { color: var(--bad); border-color: #7a3a3a; }
+    .controls { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; margin-top: auto; }
+    select, button {
+      background: #10141d;
+      color: var(--text);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 0.42rem 0.65rem;
+      font: inherit;
+    }
+    button.deploy {
+      background: var(--accent);
+      border-color: #2f78c2;
+      color: #041018;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.deploy:disabled, button.stop:disabled { opacity: 0.5; cursor: wait; }
+    button.stop { background: #3a4458; color: var(--text); cursor: pointer; }
+    .error { color: var(--bad); font-size: 0.8rem; white-space: pre-wrap; }
+    .empty { color: var(--muted); padding: 0.5rem 0; }
+    .panel {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      padding: 1rem 1.1rem;
+    }
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(110px, 1fr));
+      gap: 0.5rem;
+      margin-top: 0.55rem;
+    }
+    .metric {
+      background: #121722;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 0.45rem 0.5rem;
+    }
+    .metric .k { color: var(--muted); font-size: 0.68rem; text-transform: uppercase; letter-spacing: 0.05em; }
+    .metric .v { font-family: var(--mono); font-size: 0.86rem; margin-top: 0.15rem; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.82rem;
+      font-family: var(--mono);
+    }
+    th, td {
+      text-align: left;
+      padding: 0.4rem 0.35rem;
+      border-bottom: 1px solid var(--line);
+      vertical-align: top;
+    }
+    th { color: var(--muted); font-weight: 500; }
+    .back { background: transparent; cursor: pointer; margin-bottom: 0.75rem; }
+    code { font-family: var(--mono); font-size: 0.84em; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Models</h1>
+    <div class="meta" id="status">connecting…</div>
+  </header>
+  <main>
+    <section id="home">
+      <h2 class="section">GPUs</h2>
+      <div class="gpu-strip" id="gpus"></div>
+      <h2 class="section" style="margin-top:1.25rem">Import and deploy</h2>
+      <div class="models" id="models"></div>
+    </section>
+    <section id="detail" class="hidden"></section>
+  </main>
+  <script>
+    const state = {
+      snapshot: null,
+      models: [],
+      selectedGpu: null,
+      busyModel: null,
+      errors: {},
+    };
+
+    const gib = (bytes) => {
+      if (bytes == null) return "—";
+      return (Number(bytes) / (1024 ** 3)).toFixed(2) + " GiB";
+    };
+    const mib = (v) => (v == null ? "—" : `${v} MiB`);
+    const shortCmd = (cmd) => {
+      if (!cmd) return "(unknown)";
+      const parts = String(cmd).trim().split(/\s+/);
+      return parts[0].split("/").pop() || parts[0];
+    };
+
+    async function fetchJson(url, options) {
+      const res = await fetch(url, options);
+      const text = await res.text();
+      let data = null;
+      try { data = text ? JSON.parse(text) : null; } catch (_) {}
+      if (!res.ok) {
+        const detail = data && data.detail ? data.detail : text;
+        throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+      }
+      return data;
+    }
+
+    function launchesByModel() {
+      const map = {};
+      Object.values((state.snapshot && state.snapshot.launches) || {}).forEach((launch) => {
+        map[launch.model_id] = launch;
+      });
+      return map;
+    }
+
+    function statusPill(status, extra) {
+      const label = extra ? `${status} · ${extra}` : status;
+      return `<span class="pill ${escapeAttr(status)}">${escapeHtml(label)}</span>`;
+    }
+
+    function insightsBlock(insights) {
+      if (!insights) return "";
+      const smi = insights.nvidia_smi || {};
+      const cupti = insights.cupti || {};
+      if (!smi.ok && !(cupti.kernels_recent || []).length) {
+        return `<div class="muted" style="font-size:0.78rem">NVIDIA insights unavailable${smi.error ? `: ${escapeHtml(smi.error)}` : ""}.</div>`;
+      }
+      const util = (smi.utilization || {}).gpu_percent;
+      const mem = smi.memory || {};
+      const power = smi.power || {};
+      const clocks = smi.clocks || {};
+      const temp = smi.temperature_c;
+      const kernels = cupti.kernels_recent || [];
+      const allocs = cupti.allocations || [];
+      const kernRows = kernels.slice(0, 8).map((k) => {
+        const dur = (k.end_ns && k.start_ns) ? (k.end_ns - k.start_ns) : null;
+        return `<tr>
+          <td>${escapeHtml(k.name || "")}</td>
+          <td>${k.block_x || 0}×${k.block_y || 1}×${k.block_z || 1}</td>
+          <td>${k.logical_threads ?? "—"}</td>
+          <td>${dur == null ? "—" : dur}</td>
+        </tr>`;
+      }).join("");
+      return `
+        <div style="margin-top:0.35rem">
+          <div class="muted" style="font-size:0.72rem;text-transform:uppercase;letter-spacing:0.06em">NVIDIA insights</div>
+          <div class="metrics">
+            <div class="metric"><div class="k">GPU util</div><div class="v">${util == null ? "—" : util + "%"}</div></div>
+            <div class="metric"><div class="k">Memory</div><div class="v">${mib(mem.used_mib)} / ${mib(mem.total_mib)}</div></div>
+            <div class="metric"><div class="k">Power</div><div class="v">${power.draw_w == null ? "—" : power.draw_w + " W"}</div></div>
+            <div class="metric"><div class="k">Temp</div><div class="v">${temp == null ? "—" : temp + " °C"}</div></div>
+            <div class="metric"><div class="k">SM clock</div><div class="v">${clocks.sm_mhz == null ? "—" : clocks.sm_mhz + " MHz"}</div></div>
+            <div class="metric"><div class="k">CUPTI kernels</div><div class="v">${kernels.length}</div></div>
+          </div>
+          ${kernels.length ? `<table style="margin-top:0.55rem"><thead><tr><th>kernel</th><th>block</th><th>logical threads</th><th>ns</th></tr></thead><tbody>${kernRows}</tbody></table>` : `<div class="muted" style="margin-top:0.45rem;font-size:0.78rem">No recent CUPTI kernels (idle, or probe not attached).</div>`}
+          ${allocs.length ? `<div class="muted" style="margin-top:0.35rem;font-size:0.78rem">${allocs.length} live allocation(s) from probe</div>` : ""}
+        </div>`;
+    }
+
+    async function refresh() {
+      try {
+        const [snap, models] = await Promise.all([
+          fetchJson("/api/snapshot"),
+          fetchJson("/api/models"),
+        ]);
+        state.snapshot = snap;
+        state.models = models.data || [];
+        document.getElementById("status").textContent =
+          snap.available === false
+            ? "collector snapshot missing — start gpuobs_collect"
+            : `polling · ${new Date().toLocaleTimeString()}`;
+        render();
+      } catch (err) {
+        document.getElementById("status").textContent = String(err.message || err);
+      }
+    }
+
+    function render() {
+      if (state.selectedGpu == null) {
+        document.getElementById("home").classList.remove("hidden");
+        document.getElementById("detail").classList.add("hidden");
+        renderGpus();
+        renderModels();
+      } else {
+        document.getElementById("home").classList.add("hidden");
+        document.getElementById("detail").classList.remove("hidden");
+        renderDetail();
+      }
+    }
+
+    function renderGpus() {
+      const root = document.getElementById("gpus");
+      const gpus = (state.snapshot && state.snapshot.gpus) || [];
+      if (!gpus.length) {
+        root.innerHTML = `<div class="empty">No GPUs in the snapshot yet.</div>`;
+        return;
+      }
+      const launches = (state.snapshot && state.snapshot.launches) || {};
+      root.innerHTML = gpus.map((gpu) => {
+        const used = gpu.memory ? gpu.memory.used_bytes : 0;
+        const total = gpu.memory ? gpu.memory.total_bytes : 1;
+        const pct = Math.min(100, Math.round((used / Math.max(total, 1)) * 100));
+        const launch = launches[String(gpu.index)];
+        const smi = gpu.nvidia_smi || {};
+        const util = (smi.ok && smi.utilization && smi.utilization.gpu_percent != null)
+          ? smi.utilization.gpu_percent
+          : (gpu.utilization ? gpu.utilization.gpu_percent : 0);
+        const temp = smi.ok ? smi.temperature_c : null;
+        const power = smi.ok && smi.power ? smi.power.draw_w : null;
+        const powerLimit = smi.ok && smi.power ? smi.power.limit_w : null;
+        return `
+          <article class="gpu-chip" data-index="${gpu.index}">
+            <div class="row">
+              <h3>GPU ${gpu.index}</h3>
+              <span class="muted">${util}%</span>
+            </div>
+            <div class="muted" style="font-size:0.75rem">${escapeHtml((gpu.name || "").replace(/^NVIDIA\s+/, ""))}</div>
+            <div class="bar"><span style="width:${pct}%"></span></div>
+            <div class="row"><span>${gib(used)}</span><span class="muted">${gib(total)}</span></div>
+            <div class="row" style="margin-top:0.35rem">
+              <span>${temp == null ? "— °C" : temp + " °C"}</span>
+              <span class="muted">${power == null ? "— W" : power + " W"}${powerLimit != null ? " / " + powerLimit + " W" : ""}</span>
+            </div>
+            ${launch ? `<div style="margin-top:0.4rem">${statusPill(launch.status, launch.model_id)}</div>` : ""}
+          </article>`;
+      }).join("");
+      root.querySelectorAll(".gpu-chip").forEach((el) => {
+        el.addEventListener("click", () => {
+          state.selectedGpu = Number(el.dataset.index);
+          render();
+        });
+      });
+    }
+
+    function renderModels() {
+      const root = document.getElementById("models");
+      const gpus = (state.snapshot && state.snapshot.gpus) || [];
+      const byModel = launchesByModel();
+      if (!state.models.length) {
+        root.innerHTML = `<div class="empty">No ready models in model-server/models.yaml.</div>`;
+        return;
+      }
+
+      root.innerHTML = ["stt", "tts", "llm"].map((slot) => {
+        const rows = state.models.filter((m) => m.slot === slot);
+        if (!rows.length) return "";
+        return rows.map((m) => {
+          const launch = byModel[m.id];
+          const canDeploy = m.folder_exists && m.has_dockerfile;
+          let badge = statusPill("ready");
+          if (!canDeploy) badge = statusPill("blocked", "folder");
+          if (launch) {
+            const extra = launch.served_ok
+              ? `GPU ${launch.gpu_index}`
+              : `GPU ${launch.gpu_index}` + (launch.serve_code != null ? ` · serve ${launch.serve_code}` : " · waiting for 200");
+            badge = statusPill(launch.status, extra);
+          }
+          const gpuOptions = gpus.map((g) => {
+            const selected = launch && launch.gpu_index === g.index ? "selected" : "";
+            return `<option value="${g.index}" ${selected}>GPU ${g.index} · ${escapeHtml((g.name || "").replace(/^NVIDIA\s+/, ""))}</option>`;
+          }).join("");
+          const busy = state.busyModel === m.id;
+          const live = launch && ["loading", "active", "inactive", "unloading"].includes(launch.status);
+          const err = state.errors[m.id] || (launch && launch.error) || "";
+          return `
+            <article class="model">
+              <div class="row">
+                <div>
+                  <h3>${escapeHtml(m.name)}</h3>
+                  <div class="muted" style="margin-top:0.25rem;font-size:0.8rem">
+                    <code>${escapeHtml(m.id)}</code> · ${escapeHtml(m.slot)}${m.runtime ? ` · ${escapeHtml(m.runtime)}` : ""}
+                  </div>
+                </div>
+                ${badge}
+              </div>
+              <div class="muted" style="font-size:0.78rem">${escapeHtml(m.folder)}</div>
+              <div class="controls">
+                <select id="gpu-${escapeAttr(m.id)}" ${!gpus.length || busy ? "disabled" : ""}>
+                  ${gpuOptions || `<option value="">no GPUs</option>`}
+                </select>
+                <button class="deploy" data-id="${escapeAttr(m.id)}" ${!canDeploy || !gpus.length || busy ? "disabled" : ""}>
+                  ${busy && !live ? "Deploying…" : "Deploy"}
+                </button>
+                <button class="stop" data-id="${escapeAttr(m.id)}" ${!live || busy || (launch && launch.status === "unloading") ? "disabled" : ""}>
+                  ${launch && launch.status === "unloading" ? "Unloading…" : "Stop"}
+                </button>
+              </div>
+              ${launch ? insightsBlock(launch.insights) : ""}
+              ${err ? `<div class="error">${escapeHtml(err)}</div>` : ""}
+            </article>`;
+        }).join("");
+      }).join("");
+
+      root.querySelectorAll("button.deploy").forEach((btn) => {
+        btn.addEventListener("click", () => deployModel(btn.dataset.id));
+      });
+      root.querySelectorAll("button.stop").forEach((btn) => {
+        btn.addEventListener("click", () => stopModel(btn.dataset.id));
+      });
+    }
+
+    async function deployModel(modelId) {
+      const select = document.getElementById(`gpu-${modelId}`);
+      const gpuIndex = Number(select && select.value);
+      if (Number.isNaN(gpuIndex)) {
+        state.errors[modelId] = "Pick a GPU.";
+        renderModels();
+        return;
+      }
+      state.busyModel = modelId;
+      state.errors[modelId] = "";
+      renderModels();
+      try {
+        await fetchJson(`/api/models/${encodeURIComponent(modelId)}/deploy`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ gpu_index: gpuIndex }),
+        });
+        await refresh();
+      } catch (err) {
+        state.errors[modelId] = String(err.message || err);
+        renderModels();
+      } finally {
+        state.busyModel = null;
+        renderModels();
+      }
+    }
+
+    async function stopModel(modelId) {
+      const launch = launchesByModel()[modelId];
+      if (!launch) return;
+      state.busyModel = modelId;
+      state.errors[modelId] = "";
+      renderModels();
+      try {
+        await fetchJson(`/api/gpus/${launch.gpu_index}/stop`, { method: "POST" });
+        await refresh();
+      } catch (err) {
+        state.errors[modelId] = String(err.message || err);
+        renderModels();
+      } finally {
+        state.busyModel = null;
+        renderModels();
+      }
+    }
+
+    function renderDetail() {
+      const root = document.getElementById("detail");
+      const gpu = ((state.snapshot && state.snapshot.gpus) || [])
+        .find((g) => g.index === state.selectedGpu);
+      if (!gpu) {
+        root.innerHTML = `<button class="back" id="back">← models</button><div class="empty">GPU not in snapshot.</div>`;
+        document.getElementById("back").onclick = () => { state.selectedGpu = null; render(); };
+        return;
+      }
+      const launch = ((state.snapshot && state.snapshot.launches) || {})[String(gpu.index)];
+      const procRows = (gpu.processes || []).map((p) => {
+        const probe = p.probe;
+        const allocs = probe && probe.allocations ? probe.allocations : [];
+        const kernels = probe && probe.kernels_recent ? probe.kernels_recent : [];
+        const allocHtml = allocs.length
+          ? `<table><thead><tr><th>address</th><th>bytes</th><th>name</th></tr></thead><tbody>${
+              allocs.slice(0, 40).map((a) =>
+                `<tr><td>${escapeHtml(a.address || "")}</td><td>${gib(a.bytes)}</td><td>${escapeHtml(a.name || "")}</td></tr>`
+              ).join("")
+            }</tbody></table>`
+          : `<div class="muted">No allocation probe data.</div>`;
+        const kernHtml = kernels.length
+          ? `<table><thead><tr><th>kernel</th><th>block</th><th>logical threads</th><th>duration ns</th></tr></thead><tbody>${
+              kernels.slice().reverse().slice(0, 30).map((k) => {
+                const dur = (k.end_ns && k.start_ns) ? (k.end_ns - k.start_ns) : null;
+                return `<tr>
+                  <td>${escapeHtml(k.name || "")}</td>
+                  <td>${k.block_x || 0}×${k.block_y || 1}×${k.block_z || 1}</td>
+                  <td>${k.logical_threads ?? "—"}</td>
+                  <td>${dur == null ? "—" : dur}</td>
+                </tr>`;
+              }).join("")
+            }</tbody></table>`
+          : `<div class="muted">No recent kernels from the probe.</div>`;
+        return `
+          <div class="panel" style="margin-top:0.85rem">
+            <div class="row">
+              <div><strong>pid ${p.pid}</strong> · ${gib(p.used_bytes)} <span class="muted">NVML</span></div>
+              <code>${escapeHtml(shortCmd(p.command))}</code>
+            </div>
+            <div class="muted" style="margin:0.35rem 0 0.75rem;font-size:0.76rem">${escapeHtml(p.command || "")}</div>
+            <h3 style="margin:0 0 0.35rem;font-size:0.9rem">Allocations</h3>
+            ${allocHtml}
+            <h3 style="margin:0.9rem 0 0.35rem;font-size:0.9rem">Kernels</h3>
+            ${kernHtml}
+          </div>`;
+      }).join("") || `<div class="panel empty" style="margin-top:0.85rem">No compute processes on this GPU.</div>`;
+
+      root.innerHTML = `
+        <button class="back" id="back">← models</button>
+        <div class="panel">
+          <div class="row">
+            <h2 style="margin:0;font-size:1.05rem">GPU ${gpu.index} · ${escapeHtml(gpu.name || "")}</h2>
+            <span class="muted">${escapeHtml(gpu.pci_bus_id || "")}</span>
+          </div>
+          <div class="bar" style="margin-top:0.75rem"><span style="width:${Math.min(100, Math.round((gpu.memory.used_bytes / Math.max(gpu.memory.total_bytes, 1)) * 100))}%"></span></div>
+          <div class="row">
+            <span>${gib(gpu.memory.used_bytes)} / ${gib(gpu.memory.total_bytes)}</span>
+            <span class="muted">GPU ${gpu.utilization.gpu_percent}% · MEM ${gpu.utilization.memory_percent}%</span>
+          </div>
+          ${insightsBlock({ nvidia_smi: gpu.nvidia_smi || {}, cupti: (launch && launch.insights && launch.insights.cupti) || {}, busy: !!(launch && launch.insights && launch.insights.busy) })}
+          ${launch ? `<div style="margin-top:0.65rem">${statusPill(launch.status, launch.model_id)}</div>` : ""}
+        </div>
+        ${procRows}
+      `;
+      document.getElementById("back").onclick = () => { state.selectedGpu = null; render(); };
+    }
+
+    function escapeHtml(s) {
+      return String(s)
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;")
+        .replaceAll('"', "&quot;");
+    }
+    function escapeAttr(s) { return escapeHtml(s).replaceAll("'", "&#39;"); }
+
+    refresh();
+    setInterval(refresh, 1500);
+  </script>
+</body>
+</html>

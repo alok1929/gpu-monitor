@@ -187,6 +187,26 @@ int main(int argc, char ** argv) {
         return inspect_gguf(path);
     }
 
+    if (!dump_tokens_path.empty()) {
+        Vocab vocab;
+        { GgufFile gf(path); vocab.load(gf); }
+        std::ifstream in(dump_tokens_path);
+        if (!in) {
+            fprintf(stderr, "cannot open --dump-tokens file: %s\n", dump_tokens_path.c_str());
+            return 1;
+        }
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        const std::vector<int32_t> ids = vocab.tokenize(ss.str(), /*add_special=*/true, /*parse_special=*/true);
+        printf("n_tokens=%zu\n", ids.size());
+        for (size_t i = 0; i < ids.size(); i++) {
+            if (i) putchar(' ');
+            printf("%d", ids[i]);
+        }
+        putchar('\n');
+        return 0;
+    }
+
     MYLLAMA_LOG("loading weights from %s ...", path);
     ModelParams mp;
     mp.path = path;
@@ -210,24 +230,6 @@ int main(int argc, char ** argv) {
     cp.prefix_cache = enable_prefix_cache;
     cp.prefix_cache_max_entries = prefix_cache_max > 0 ? prefix_cache_max : 64;
     cp.profile_layers = profile_layers;
-
-    if (!dump_tokens_path.empty()) {
-        std::ifstream in(dump_tokens_path);
-        if (!in) {
-            fprintf(stderr, "cannot open --dump-tokens file: %s\n", dump_tokens_path.c_str());
-            return 1;
-        }
-        std::ostringstream ss;
-        ss << in.rdbuf();
-        const std::vector<int32_t> ids = vocab.tokenize(ss.str(), /*add_bos=*/true);
-        printf("n_tokens=%zu\n", ids.size());
-        for (size_t i = 0; i < ids.size(); i++) {
-            if (i) putchar(' ');
-            printf("%d", ids[i]);
-        }
-        putchar('\n');
-        return 0;
-    }
 
     ModelRunner runner;
     runner.init(*gemma, cp);

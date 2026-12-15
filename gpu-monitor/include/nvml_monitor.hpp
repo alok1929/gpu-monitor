@@ -11,7 +11,10 @@
 // different NVML index.
 //
 // Utilization here is a device-level driver sample. It is not an SM-level
-// or warp-scheduler counter. Those remain future CUPTI / Nsight work.
+// or warp-scheduler counter. Per-kernel grids, logical thread counts, and
+// live allocations come from libgpuobs_inject.so via CUPTI activity records
+// and are joined by pid in gpuobs_collect. Resident warps and busy CUDA
+// cores are still not reported.
 
 namespace gpuobs {
 

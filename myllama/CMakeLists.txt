@@ -182,3 +182,10 @@ if(MYLLAMA_BUILD_PYTHON)
 endif()
 
 # OpenAI HTTP API is FastAPI + pybind myllama_engine (python/myllama_server).
+add_executable(tokenize_cli
+    tools/tokenize_cli.cpp
+    tokenizer/vocab.cpp
+    utils/gguf.cpp
+)
+target_include_directories(tokenize_cli PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ggml/include)
+target_link_libraries(tokenize_cli PRIVATE ggml ggml-base ggml-cpu)

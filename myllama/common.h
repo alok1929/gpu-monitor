@@ -25,10 +25,15 @@ namespace gkey {
     constexpr const char * SLIDING_WINDOW = "%s.attention.sliding_window";
 
     constexpr const char * TOK_LIST       = "tokenizer.ggml.tokens";
+    constexpr const char * TOK_SCORES     = "tokenizer.ggml.scores";
     constexpr const char * TOK_TYPES      = "tokenizer.ggml.token_type";
+    constexpr const char * TOK_MODEL      = "tokenizer.ggml.model";
     constexpr const char * TOK_BOS        = "tokenizer.ggml.bos_token_id";
     constexpr const char * TOK_EOS        = "tokenizer.ggml.eos_token_id";
+    constexpr const char * TOK_UNK        = "tokenizer.ggml.unknown_token_id";
     constexpr const char * TOK_ADD_BOS    = "tokenizer.ggml.add_bos_token";
+    constexpr const char * TOK_ADD_EOS    = "tokenizer.ggml.add_eos_token";
+    constexpr const char * TOK_ADD_PREFIX = "tokenizer.ggml.add_space_prefix";
 }
 
 inline std::string arch_key(const char * fmt, const std::string & arch) {

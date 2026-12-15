@@ -1,40 +1,19 @@
 #pragma once
 
-#include <cuda_runtime.h>
+#include "gpu_api_error.hpp"
 
 #include <cstddef>
 #include <cstdint>
-#include <stdexcept>
 #include <string>
 
 // CUDA Runtime view of one device.
 //
 // This module reports hardware limits, context memory, and the launch
 // configuration of kernels this process starts. It does not report how many
-// CUDA cores, warps, or SMs are executing at an instant. That activity is a
-// profiling question (CUPTI or Nsight) and is intentionally not invented here.
-//
-// Extension points for a later observability lab, not implemented in this
-// milestone:
-//   - a launch record (name, grid, block, stream, start/stop) for CUPTI
-//   - an allocation log around cudaMalloc / cudaFree
-//   - a separate profiler module that consumes those records
+// CUDA cores, warps, or SMs are executing at an instant. Per-kernel grids
+// and live allocations for other processes come from libgpuobs_inject.so.
 
 namespace gpuobs {
-
-class GpuApiError : public std::runtime_error {
- public:
-  GpuApiError(std::string api, std::string description);
-
-  std::string api;
-  std::string description;
-};
-
-inline void checkCuda(cudaError_t result, const char* api) {
-  if (result != cudaSuccess) {
-    throw GpuApiError(api, cudaGetErrorString(result));
-  }
-}
 
 // Static properties from cudaGetDeviceProperties. Clock fields are zero when
 // the runtime does not report them (they are deprecated in recent toolkits).

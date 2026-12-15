@@ -1,8 +1,34 @@
 # GPU Observability Monitor
 
-A small Linux monitor that reads one NVIDIA GPU through the CUDA Runtime API and NVML. It is the first piece of an LLM inference observability lab: it shows what the driver will actually tell us before any framework (vLLM, PyTorch, or otherwise) is involved.
+A one-stop view of every NVIDIA GPU on the machine: which processes are on each card, where the framebuffer went, and — when a process is started with the CUPTI probe — its live allocations and recent kernels.
 
-Every number the program prints comes from a CUDA or NVML call, or is labeled as calculated from those calls. The program does not invent SM activity, warp-scheduler state, or a count of CUDA cores that are busy.
+Every number comes from a CUDA, NVML, or CUPTI call, or is labeled as calculated. The program does not invent SM activity, resident warps, or a count of CUDA cores that are busy.
+
+## One-stop page
+
+```bash
+mkdir -p build && cd build && cmake .. && make -j$(nproc)
+./gpuobs_collect                  # writes /tmp/gpuobs.snapshot.json
+# elsewhere:
+python3 -m venv ../api/.venv && ../api/.venv/bin/pip install -r ../api/requirements.txt
+cd ../api && .venv/bin/python server.py   # http://localhost:8200
+```
+
+The page lists every ready model from `model-server/models.yaml`. Pick a GPU on the model card and hit Deploy (`POST /api/models/{id}/deploy`). A strip of GPUs at the top shows fill; click one for that card's process / kernel split.
+
+Deployed models move through **loading → active / inactive → unloading**. A model stays **loading** until a real serve request returns HTTP 200 (TTS `POST /v1/audio/speech`, LLM chat, or STT transcription) — `/health` alone is not enough. After that, **active** means the GPU is busy and **inactive** means it is idle. Cards also show continuous `nvidia-smi` insights (temp, power, util, clocks) plus CUPTI rows when the probe is attached.
+
+Kernel and per-allocation rows appear only for processes started with the probe:
+
+```bash
+CUDA_INJECTION64_PATH=$PWD/build/libgpuobs_inject.so \
+GPUOBS_SINK=/tmp/gpuobs.sock \
+./build/gpu_monitor
+```
+
+`gpuobs_collect` joins those probe reports by pid. A process already running without the library still shows on the card via NVML; its kernel table stays empty until it is restarted with the probe.
+
+The C collector never names a model. Model ids and the load button live in `api/config.py` (reads `model-server/models.yaml`) and `api/launcher.py`.
 
 ## Requirements
 
@@ -162,17 +188,29 @@ gpu-monitor/
 ├── CMakeLists.txt
 ├── README.md
 ├── include/
-│   ├── cuda_monitor.hpp    CUDA device properties, memory, allocation, launch
-│   └── nvml_monitor.hpp    NVML identity, memory, utilization, max clocks
+│   ├── cuda_monitor.hpp     CUDA device properties, memory, allocation, launch
+│   ├── nvml_monitor.hpp     single-device NVML (allocation experiment)
+│   ├── nvml_inventory.hpp   every NVML device + compute processes
+│   ├── gpu_api_error.hpp
+│   └── gpuobs_probe.hpp     optional gpuobs_name_region hook
 ├── src/
-│   ├── main.cpp            CLI, one-second loop, allocation experiment
+│   ├── main.cpp             allocation experiment (gpu_monitor)
+│   ├── inject.cpp           libgpuobs_inject.so (CUPTI)
+│   ├── collect.cpp          gpuobs_collect
+│   ├── nvml_inventory.cpp
 │   ├── cuda_monitor.cpp
 │   └── nvml_monitor.cpp
-└── cuda/
-    └── gpu_kernels.cu      fillFloatKernel
+├── cuda/
+│   └── gpu_kernels.cu       fillFloatKernel
+├── api/
+│   ├── server.py            FastAPI: snapshot, models, load/stop
+│   ├── config.py            ready models from model-server/models.yaml
+│   ├── launcher.py          docker compose one slot onto one GPU
+│   └── static/index.html    GPU list + card detail
+└── model-server/            VoicEra model slots (moved here for the lab)
 ```
 
-Later pieces (CUPTI activity, allocation tracking, Nsight metrics, SM and warp counters) should be new modules that consume the same device identity and launch records. They should not be inferred from the counters this milestone prints.
+Busy CUDA cores, resident warps, and which SM holds which bytes stay blank. Those are not in CUPTI activity records, and this repo does not invent them.
 
 ## Failure behavior
 

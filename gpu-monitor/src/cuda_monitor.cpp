@@ -48,11 +48,6 @@ CudaDeviceInfo queryDevice(int deviceId) {
 
 }  // namespace
 
-GpuApiError::GpuApiError(std::string apiIn, std::string descriptionIn)
-    : std::runtime_error(apiIn + ": " + descriptionIn),
-      api(std::move(apiIn)),
-      description(std::move(descriptionIn)) {}
-
 CudaMonitor::CudaMonitor(int deviceId) : deviceId_(deviceId) {
   int deviceCount = 0;
   checkCuda(cudaGetDeviceCount(&deviceCount), "cudaGetDeviceCount");

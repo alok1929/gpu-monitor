@@ -30,6 +30,7 @@ struct GgufFile {
 
     std::vector<std::string> arr_strs(const std::string & key) const;
     std::vector<int32_t>     arr_i32(const std::string & key) const;
+    std::vector<float>       arr_f32(const std::string & key) const;
 
     ggml_tensor * tensor(const std::string & name) const;
     size_t        tensor_file_offset(const std::string & name) const;
